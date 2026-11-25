@@ -8,10 +8,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	peers "github.com/WillyV3/cp3"
+	"github.com/WillyV3/cp3/internal/claudecode"
 )
 
 // cmdDoctor walks the setup chain in dependency order and says the one thing
@@ -23,6 +25,47 @@ func readCfg(home, name string) string {
 		return ""
 	}
 	return string(b)
+}
+
+// identityVerdict is doctor's "my identity" line. who is the name a cp3
+// command run here sends as; dirName is what a session STARTED in this
+// directory would ask for (dirSrc is ResolveIdentity's source, marker the file
+// it came from). The two differ once a session has renamed itself, and judging
+// the directory's name then failed a healthy session (inspiron, 2026-11-23).
+// An empty detail means there is no identity here and nothing to report.
+func identityVerdict(who claudecode.Session, dirName, dirSrc, marker string, roster []peers.Peer) (ok, warn bool, detail string) {
+	live := func(name string) bool {
+		return slices.ContainsFunc(roster, func(p peers.Peer) bool { return p.Agent == name })
+	}
+	if who.Source == "mcp" { // run from inside a session: judge the name it holds
+		switch want := who.MCP.Wanted; {
+		case !live(who.Name):
+			return false, false, fmt.Sprintf("this session is %q, which is NOT on the roster — messages to it go nowhere", who.Name)
+		case want != "" && want != who.Name:
+			return true, true, fmt.Sprintf("this session is %q: it wanted %q, which another session holds", who.Name, want)
+		case marker != "" && dirName != who.Name:
+			return true, true, fmt.Sprintf("this session is %q and on the roster, but the next one started here will ask for %q (from %s)", who.Name, dirName, marker)
+		}
+		return true, false, fmt.Sprintf("%q (this session) is on the roster", who.Name)
+	}
+	if dirName == "" {
+		return true, false, ""
+	}
+	from := dirSrc
+	if marker != "" {
+		from = marker
+	}
+	if live(dirName) {
+		return true, false, fmt.Sprintf("%q (from %s) is on the roster", dirName, from)
+	}
+	// A dir nobody is working in has no peer, and that is not a fault: FAIL
+	// only when a session here is running under some other name.
+	for _, p := range roster {
+		if p.Machine == who.Machine && p.Cwd == who.Cwd {
+			return false, false, fmt.Sprintf("%q (from %s) is NOT on the roster, but %q is running in this dir — messages to %q go nowhere", dirName, from, p.Agent, dirName)
+		}
+	}
+	return true, true, fmt.Sprintf("%q (from %s) is NOT on the roster — no session in this dir", dirName, from)
 }
 
 func cmdDoctor(args []string) {
@@ -105,33 +148,14 @@ func cmdDoctor(args []string) {
 		// "8 peers online" says the NETWORK is healthy; it says nothing about
 		// whether THIS session is reachable. doctor reported ALL PASS through
 		// a total registration outage on xps because it never asked that.
-		name, src := peers.ResolveIdentity(cwd, "")
-		if name != "" {
-			var found bool
-			for _, p := range list {
-				if p.Agent == name {
-					found = true
-					break
-				}
-			}
-			// A dir nobody is working in has no peer, and that is not a fault:
-			// FAIL only when a session here is running under some other name.
-			host, _ := os.Hostname()
-			occupied := false
-			for _, p := range list {
-				if p.Machine == host && p.Cwd == cwd {
-					occupied = true
-					break
-				}
-			}
-			detail := fmt.Sprintf("%q (from %s) is on the roster", name, src)
-			if !found {
-				detail = fmt.Sprintf("%q (from %s) is NOT on the roster — no session in this dir", name, src)
-				if occupied {
-					detail = fmt.Sprintf("%q (from %s) is NOT on the roster, but a session in this dir is — messages to it go nowhere", name, src)
-				}
-			}
-			report(found, !found && !occupied, "my identity", detail,
+		dirName, dirSrc := peers.ResolveIdentity(cwd, "")
+		marker := ""
+		if dirSrc == "file" {
+			marker = peers.MarkerPath(cwd)
+		}
+		who := claudecode.Describe(os.Getppid(), cwd)
+		if ok, warn, detail := identityVerdict(who, dirName, dirSrc, marker, list); detail != "" {
+			report(ok, warn, "my identity", detail,
 				"a session here holds another name; check `cp3 peers`, or for a stale ~/.local/share/cp3/by-claude-pid state file")
 		}
 

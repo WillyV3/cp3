@@ -34,17 +34,28 @@ func ResolveIdentity(cwd, explicit string) (name, source string) {
 	if v := os.Getenv("CLAUDE_PEERS_AGENT"); v != "" {
 		return SanitizeName(v), "env"
 	}
-	for _, marker := range [...]string{identityMarkerFile, identityMarkerFileLegacy} {
-		if b, err := os.ReadFile(filepath.Join(cwd, marker)); err == nil {
-			if v := strings.TrimSpace(string(b)); v != "" {
-				return SanitizeName(v), "file"
-			}
-		}
+	if p := MarkerPath(cwd); p != "" {
+		b, _ := os.ReadFile(p)
+		return SanitizeName(string(b)), "file"
 	}
 	if n := SanitizeName(filepath.Base(cwd)); n != "" && n != "/" {
 		return n, "default"
 	}
 	return "", "none"
+}
+
+// MarkerPath is the marker file ResolveIdentity takes cwd's name from, or ""
+// when there is none. Two file names are read, so "from file" alone does not
+// say which one won: on inspiron a .cp3-peer-name nobody remembered shadowed
+// the .claude-peers-agent everyone was looking at.
+func MarkerPath(cwd string) string {
+	for _, marker := range [...]string{identityMarkerFile, identityMarkerFileLegacy} {
+		p := filepath.Join(cwd, marker)
+		if b, err := os.ReadFile(p); err == nil && strings.TrimSpace(string(b)) != "" {
+			return p
+		}
+	}
+	return ""
 }
 
 // SanitizeName makes a string safe as a NATS subject token (names ride in
