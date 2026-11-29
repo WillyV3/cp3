@@ -32,19 +32,27 @@ export default function (pi: ExtensionAPI) {
   let sub: ChildProcess | undefined
   let roster: ReturnType<typeof setInterval> | undefined
   let me = "" // the name cp3 says we hold; empty until the hello line arrives
+  // The session's ctx, until shutdown. pi throws on a ctx that outlived its
+  // session, and a roster fetch can return after that: a headless run exited 1
+  // with its work already done. Nothing writes to a ctx that is not this one.
+  let live: ExtensionContext | undefined
+  const status = (text: string) => {
+    if (live?.hasUI) live.ui.setStatus(STATUS_KEY, text)
+  }
 
   pi.on("session_start", async (_event, ctx) => {
+    live = ctx
     const args = ["subscribe", "--runtime", "pi", "--machine", hostname(), "--cwd", ctx.cwd]
     if (CONFIGURED) args.push("--agent", CONFIGURED)
     sub = spawn(CP3, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] })
-    sub.on("error", (err) => status(ctx, `○ cp3 unavailable · ${err.message}`))
+    sub.on("error", (err) => status(`○ cp3 unavailable · ${err.message}`))
 
     createInterface({ input: sub.stdout! }).on("line", (line) => {
       const msg = parse(line)
       if (!msg) return
       if ((msg as Hello).type === "hello") {
         me = (msg as Hello).agent
-        refreshStatus(ctx)
+        refreshStatus()
         return
       }
       const m = msg as Inbound
@@ -56,16 +64,17 @@ ${m.content}`, { deliverAs: "steer" })
     // the user looks instead of leaving a healthy-looking session that is deaf.
     sub.on("exit", (code) => {
       me = ""
-      status(ctx, `○ cp3 subscriber exited (${code})`)
+      status(`○ cp3 subscriber exited (${code})`)
     })
 
-    roster = setInterval(() => refreshStatus(ctx), ROSTER_EVERY_MS)
+    roster = setInterval(() => refreshStatus(), ROSTER_EVERY_MS)
   })
 
   // The subscriber holds the peer name. If it outlives pi, the name stays "up"
   // and mail is delivered to nobody. pi's teardown event is session_shutdown;
   // the process "exit" hook covers any path that skips it.
   const stop = () => {
+    live = undefined
     if (roster) clearInterval(roster)
     roster = undefined
     sub?.removeAllListeners("exit") // we are ending it; pi's ctx is already gone
@@ -126,7 +135,7 @@ ${m.content}`, { deliverAs: "steer" })
     },
   })
 
-  async function refreshStatus(ctx: ExtensionContext) {
+  async function refreshStatus() {
     if (!me) return
     try {
       const rows = await fetchRoster()
@@ -134,9 +143,9 @@ ${m.content}`, { deliverAs: "steer" })
       const mine = rows.find((r) => r.name === me)
       const mail = mine?.pending ? ` · ✉${mine.pending}` : ""
       const drift = CONFIGURED && me !== CONFIGURED ? ` · wanted ${CONFIGURED}` : ""
-      status(ctx, `● ${me} · ${up} up${mail}${drift}`)
+      status(`● ${me} · ${up} up${mail}${drift}`)
     } catch {
-      status(ctx, `○ ${me} · peers down`)
+      status(`○ ${me} · peers down`)
     }
   }
 }
@@ -145,10 +154,6 @@ async function fetchRoster(): Promise<RosterRow[]> {
   const { code, out } = await run(CP3, ["peers", "--json"])
   if (code !== 0) throw new Error(out || `cp3 peers exited ${code}`)
   return JSON.parse(out) as RosterRow[]
-}
-
-function status(ctx: ExtensionContext, text: string) {
-  if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, text)
 }
 
 // What a message answers, as cp3 words it for every runtime.
