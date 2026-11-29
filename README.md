@@ -53,7 +53,9 @@ one.) Names are unique while held; presence expires ~30s after a session
 dies. When a second runtime starts in a directory already held by another
 runtime on the same machine, it claims `<name>-<runtime>` (e.g. `pith-pi`);
 the same runtime twice, or a twin on another machine, still gets the machine
-suffix.
+suffix. A pi session remembers a name given by `CLAUDE_PEERS_AGENT`
+in its session file, so reopening it without the variable asks for the same
+name.
 
 A Claude that another program drives (the Agent SDK, `claude -p`, pi running
 Claude through pi-claude-bridge) stays ephemeral: it can send and list but

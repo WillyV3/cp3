@@ -8,10 +8,13 @@
 //
 // Install: copy to ~/.pi/agent/extensions/peer.ts (or .pi/extensions/peer.ts).
 // Identity is cp3's own: --agent from CLAUDE_PEERS_AGENT (or PEER_NAME) when
-// set, otherwise `cp3 subscribe` resolves it from the directory exactly as it
-// does for Claude Code. The name actually held (a collision fallback such as
+// set, otherwise the name this pi session was last given that way, otherwise
+// `cp3 subscribe` resolves it from the directory exactly as it does for Claude
+// Code. A name set by the environment is written into the session file, so a
+// session reopened without the variable (pi --session, /resume, a launcher)
+// asks for the same name. The name actually held (a collision fallback such as
 // "pith-pi" included) comes back on the hello line; that is the only name this
-// adapter ever uses. NATS_URL / NATS_CREDS pass through to cp3; CP3_BIN
+// adapter ever sends as. NATS_URL / NATS_CREDS pass through to cp3; CP3_BIN
 // overrides the binary (default "cp3").
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { Type } from "typebox"
@@ -20,7 +23,8 @@ import { createInterface } from "node:readline"
 import { hostname } from "node:os"
 
 const CP3 = process.env.CP3_BIN ?? "cp3"
-const CONFIGURED = process.env.CLAUDE_PEERS_AGENT ?? process.env.PEER_NAME ?? ""
+const FROM_ENV = process.env.CLAUDE_PEERS_AGENT ?? process.env.PEER_NAME ?? ""
+const NAME_ENTRY = "cp3-peer" // session-file entry: { agent: the name asked for }
 const STATUS_KEY = "cp3"
 const ROSTER_EVERY_MS = 15_000
 
@@ -32,6 +36,7 @@ export default function (pi: ExtensionAPI) {
   let sub: ChildProcess | undefined
   let roster: ReturnType<typeof setInterval> | undefined
   let me = "" // the name cp3 says we hold; empty until the hello line arrives
+  let wanted = "" // the name this session asks for; empty leaves it to cp3
   // The session's ctx, until shutdown. pi throws on a ctx that outlived its
   // session, and a roster fetch can return after that: a headless run exited 1
   // with its work already done. Nothing writes to a ctx that is not this one.
@@ -40,10 +45,18 @@ export default function (pi: ExtensionAPI) {
     if (live?.hasUI) live.ui.setStatus(STATUS_KEY, text)
   }
 
-  pi.on("session_start", async (_event, ctx) => {
+  pi.on("session_start", async (event, ctx) => {
     live = ctx
+    // The name asked for is what is stored, never the name held: a fallback
+    // taken after one collision must not become what every resume asks for.
+    const stored = storedName(ctx)
+    wanted = FROM_ENV || stored
+    // The environment names the session pi was launched on. A session switched
+    // to inside the same process keeps the name it has stored; the environment
+    // only fills a gap there, or one /resume would rename it for good.
+    if (FROM_ENV && FROM_ENV !== stored && (!stored || event.reason === "startup")) pi.appendEntry(NAME_ENTRY, { agent: FROM_ENV })
     const args = ["subscribe", "--runtime", "pi", "--machine", hostname(), "--cwd", ctx.cwd]
-    if (CONFIGURED) args.push("--agent", CONFIGURED)
+    if (wanted) args.push("--agent", wanted)
     sub = spawn(CP3, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] })
     sub.on("error", (err) => status(`○ cp3 unavailable · ${err.message}`))
 
@@ -142,12 +155,23 @@ ${m.content}`, { deliverAs: "steer" })
       const up = rows.filter((r) => r.up).length
       const mine = rows.find((r) => r.name === me)
       const mail = mine?.pending ? ` · ✉${mine.pending}` : ""
-      const drift = CONFIGURED && me !== CONFIGURED ? ` · wanted ${CONFIGURED}` : ""
+      const drift = wanted && me !== wanted ? ` · wanted ${wanted}` : ""
       status(`● ${me} · ${up} up${mail}${drift}`)
     } catch {
       status(`○ ${me} · peers down`)
     }
   }
+}
+
+// The newest name this session file remembers. Every entry counts, not only
+// the current branch: the name belongs to the session, and a fork carries it.
+function storedName(ctx: ExtensionContext): string {
+  let name = ""
+  for (const e of ctx.sessionManager.getEntries()) {
+    const agent = e.type === "custom" && e.customType === NAME_ENTRY ? (e.data as { agent?: unknown })?.agent : undefined
+    if (typeof agent === "string" && agent) name = agent
+  }
+  return name
 }
 
 async function fetchRoster(): Promise<RosterRow[]> {
