@@ -353,6 +353,15 @@ func (c *Client) Register(ctx context.Context, p Peer) error {
 }
 
 func (c *Client) putPresence(ctx context.Context, p Peer) error {
+	return c.writePresence(ctx, p, func(kv jetstream.KeyValue, val []byte) error {
+		_, err := kv.Put(ctx, p.Agent, val)
+		return err
+	})
+}
+
+// writePresence stores p's record through write, which decides whether the
+// write is unconditional (Put) or only lands on the record its caller read.
+func (c *Client) writePresence(ctx context.Context, p Peer, write func(kv jetstream.KeyValue, val []byte) error) error {
 	kv, err := c.kvBucket(ctx)
 	if err != nil {
 		return err
@@ -364,7 +373,7 @@ func (c *Client) putPresence(ctx context.Context, p Peer) error {
 	if err != nil {
 		return fmt.Errorf("marshal peer: %w", err)
 	}
-	if _, err := kv.Put(ctx, p.Agent, val); err != nil {
+	if err := write(kv, val); err != nil {
 		return fmt.Errorf("kv put %s: %w", p.Agent, err)
 	}
 	return nil
@@ -375,21 +384,57 @@ var ErrNameTaken = errors.New("agent name already held")
 
 // Claim registers p only if the name is free (or already held by p's own
 // session). Returns ErrNameTaken + the current holder otherwise.
-// ponytail: best-effort uniqueness via the presence KV — a dead holder's key
-// expires in one TTL (30s), then the name frees. A tighter guarantee would need
-// a lock stream; not worth it for a fleet of agents.
+//
+// The name is free only when the read says so: a read that fails is not an
+// answer, and the claim fails with it. The write is conditional too. A free
+// name is created, and p's own record is updated at the revision that was
+// read, so a claim can never land on top of a record it has not seen. Both
+// used to be a blind Put, and a Mac waking from sleep took "astrobot" from
+// the session that held it.
+//
+// A dead holder's record expires in one TTL (30s), then the name frees.
 func (c *Client) Claim(ctx context.Context, p Peer) (*Peer, error) {
 	kv, err := c.kvBucket(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if entry, err := kv.Get(ctx, p.Agent); err == nil {
-		var holder Peer
-		if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session {
-			return &holder, ErrNameTaken
-		}
+	if p.TS == 0 {
+		p.TS = nowMillis()
 	}
-	return nil, c.Register(ctx, p)
+	// Each pass reads the name and writes against what it read. A write that
+	// loses to someone else's reads again; three losses in a row is an error.
+	for range 3 {
+		var write func(jetstream.KeyValue, []byte) error
+		entry, err := kv.Get(ctx, p.Agent)
+		switch {
+		case errors.Is(err, jetstream.ErrKeyNotFound):
+			write = func(kv jetstream.KeyValue, val []byte) error {
+				_, err := kv.Create(ctx, p.Agent, val)
+				return err
+			}
+		case err != nil:
+			return nil, fmt.Errorf("kv get %s: %w", p.Agent, err)
+		default:
+			var holder Peer
+			if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session {
+				return &holder, ErrNameTaken
+			}
+			write = func(kv jetstream.KeyValue, val []byte) error {
+				_, err := kv.Update(ctx, p.Agent, val, entry.Revision())
+				return err
+			}
+		}
+		if _, err := c.ensureInbox(ctx, p.Agent); err != nil {
+			return nil, err
+		}
+		if err := c.writePresence(ctx, p, write); errors.Is(err, jetstream.ErrKeyExists) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		return nil, c.publish(ctx, "peers.lifecycle.register", EventRegister, p.Agent, p)
+	}
+	return nil, fmt.Errorf("claim %s: the record kept changing under the claim", p.Agent)
 }
 
 // ClaimWithFallback claims p.Agent, falling back when another live session
