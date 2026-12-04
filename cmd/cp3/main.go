@@ -503,10 +503,7 @@ func cmdWatch(args []string) {
 		host, _ := os.Hostname()
 		cwd, _ := os.Getwd()
 		p := peers.Peer{Agent: *as, Machine: host, Cwd: cwd, Session: fmt.Sprintf("watch-%d", os.Getpid())}
-		if err := c.Register(ctx, p); err != nil {
-			fmt.Fprintln(os.Stderr, "watch: register:", err)
-			os.Exit(1)
-		}
+		claimOrExit(ctx, c, p, "watch")
 		defer c.Deregister(context.Background(), *as)
 		go func() {
 			tk := time.NewTicker(15 * time.Second)
@@ -526,6 +523,21 @@ func cmdWatch(args []string) {
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "watch:", err)
+		os.Exit(1)
+	}
+}
+
+// claimOrExit takes p's name for a command a person started, or says who
+// holds it and exits. These two commands used to register blind, which wrote
+// over a live session's record like any other unconditional write.
+func claimOrExit(ctx context.Context, c *peers.Client, p peers.Peer, cmd string) {
+	holder, err := c.Claim(ctx, p)
+	if errors.Is(err, peers.ErrNameTaken) {
+		fmt.Fprintf(os.Stderr, "%s: name %q is held by session %s on %s\n", cmd, p.Agent, holder.Session, holder.Machine)
+		os.Exit(1)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s: %v\n", cmd, err)
 		os.Exit(1)
 	}
 }
@@ -550,10 +562,7 @@ func cmdRegister(args []string) {
 		os.Exit(1)
 	}
 	p := peers.Peer{Agent: *agent, Machine: *machine, Cwd: *cwd, Session: *session}
-	if err := c.Register(ctx, p); err != nil {
-		fmt.Fprintln(os.Stderr, "register:", err)
-		os.Exit(1)
-	}
+	claimOrExit(ctx, c, p, "register")
 	fmt.Printf("registered %s — heartbeating every 15s (ctrl-c to leave)\n", *agent)
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()

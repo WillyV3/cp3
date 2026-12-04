@@ -3,6 +3,7 @@ package peers
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -106,5 +107,47 @@ func TestClaimTakesAFreeName(t *testing.T) {
 	}
 	if err := c.Heartbeat(ctx, "astrobot", first.Session, ""); err != nil {
 		t.Fatalf("heartbeat after claiming a released name: %v", err)
+	}
+}
+
+// A name that just came free (its holder died, or the broker was away past
+// the TTL) is claimed by everyone who wants it at the same instant. One wins.
+func TestClaimOfAFreeNameHasOneWinner(t *testing.T) {
+	s := runServer(t)
+	ctx := context.Background()
+	const claimants = 24
+	clients := make([]*Client, claimants)
+	for i := range clients {
+		clients[i] = newClient(t, s)
+	}
+	for round := range 5 {
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		errs := make([]error, claimants)
+		for i, c := range clients {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, errs[i] = c.Claim(ctx, Peer{Agent: "astrobot", Machine: "m", Session: "s-" + string(rune('a'+i))})
+			}()
+		}
+		close(start)
+		wg.Wait()
+		won := 0
+		for _, err := range errs {
+			switch {
+			case err == nil:
+				won++
+			case !errors.Is(err, ErrNameTaken):
+				t.Errorf("round %d: a loser got %v, want ErrNameTaken", round, err)
+			}
+		}
+		if won != 1 {
+			t.Fatalf("round %d: %d sessions claimed the same free name", round, won)
+		}
+		if err := clients[0].Deregister(ctx, "astrobot"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
