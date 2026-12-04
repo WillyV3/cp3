@@ -12,7 +12,7 @@
 package mcp
 
 import (
-	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -39,7 +39,15 @@ type rpcReq struct {
 }
 
 type transport struct {
-	scanner *bufio.Scanner
+	// in is stdin. Lines are split here, not by a bufio.Scanner, because a
+	// reload must know that no byte of a request is held in this process:
+	// pending is everything read and not yet returned.
+	in      io.Reader
+	pending []byte
+	// deadline bounds one read of in, and idle runs each time a read times
+	// out with nothing pending. Both nil where stdin cannot time out.
+	deadline func(time.Time) error
+	idle     func()
 	// out is where JSON-RPC goes. Injectable because hardcoding os.Stdout
 	// made every tool handler untestable — which is how the delivery bugs
 	// (ack-without-injection, success-into-the-void) shipped from a function
@@ -49,20 +57,46 @@ type transport struct {
 }
 
 func newTransport() *transport {
-	sc := bufio.NewScanner(os.Stdin)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	return &transport{scanner: sc, out: os.Stdout}
+	t := &transport{in: os.Stdin, out: os.Stdout}
+	if in := pollableStdin(); in != nil {
+		t.in, t.deadline = in, in.SetReadDeadline
+	}
+	return t
 }
 
+const (
+	maxRequest = 1 << 20     // one JSON-RPC line
+	idleEvery  = time.Second // how long a read waits before the idle hook runs
+)
+
+// read returns the next request line. While stdin is quiet it wakes every
+// idleEvery and, if no part of a request has arrived, runs the idle hook.
 func (t *transport) read() (rpcReq, error) {
-	if !t.scanner.Scan() {
-		if err := t.scanner.Err(); err != nil {
+	buf := make([]byte, 64<<10)
+	for {
+		if i := bytes.IndexByte(t.pending, '\n'); i >= 0 {
+			var r rpcReq
+			err := json.Unmarshal(t.pending[:i], &r)
+			t.pending = t.pending[i+1:]
+			return r, err
+		}
+		if len(t.pending) > maxRequest {
+			return rpcReq{}, errors.New("request line too long")
+		}
+		if t.deadline != nil {
+			t.deadline(time.Now().Add(idleEvery))
+		}
+		n, err := t.in.Read(buf)
+		t.pending = append(t.pending, buf[:n]...)
+		switch {
+		case errors.Is(err, os.ErrDeadlineExceeded):
+			if len(t.pending) == 0 && t.idle != nil {
+				t.idle()
+			}
+		case err != nil:
 			return rpcReq{}, err
 		}
-		return rpcReq{}, io.EOF
 	}
-	var r rpcReq
-	return r, json.Unmarshal(t.scanner.Bytes(), &r)
 }
 
 func (t *transport) write(v any) {
@@ -167,6 +201,12 @@ type server struct {
 	post       func(text string) error // puts text in front of the session (Inbox.Post)
 	pushCancel context.CancelFunc      // stops inbox consumption if the name is lost
 
+	// busy is held shared by anything a reload must not cut in half: a
+	// message between its arrival and its ack, a heartbeat tick, a replay.
+	// The reload takes it exclusively, or waits for the next quiet second.
+	busy   sync.RWMutex
+	reload *reloader // nil: this server never reloads itself
+
 	mu     sync.Mutex
 	unread []peers.Message // received but not posted; check_messages hands them over
 }
@@ -270,7 +310,8 @@ var replayDelay = 2 * time.Second
 // Run serves MCP over stdio until stdin closes. Thin shell: dial, read the
 // world, hand policy to newServer, own the goroutines and exit codes.
 func Run() {
-	c, err := boot.Connect()
+	var c *peers.Client
+	err := patientIfReloaded(func() (err error) { c, err = boot.Connect(); return })
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "[cp3-mcp] connect:", err)
 		os.Exit(1)
@@ -278,7 +319,7 @@ func Run() {
 	defer c.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if err := c.Setup(ctx); err != nil {
+	if err := patientIfReloaded(func() error { return c.Setup(ctx) }); err != nil {
 		fmt.Fprintln(os.Stderr, "[cp3-mcp] setup:", err)
 		os.Exit(1)
 	}
@@ -310,11 +351,16 @@ func Run() {
 
 	if len(missed) > 0 {
 		go func(ms []peers.Message) {
+			s.busy.RLock() // these are off the disk and only in memory until shown
+			defer s.busy.RUnlock()
 			time.Sleep(replayDelay)
 			for _, m := range ms {
 				s.notifyMessage(m, true)
 			}
 		}(missed)
+	}
+	if s.reload = newReloader(); s.reload != nil {
+		s.t.idle = s.maybeReload
 	}
 
 	if s.me != "" {
@@ -428,6 +474,8 @@ func (s *server) tryReclaim(ctx context.Context) {
 	s.writeState()
 	if missed := spoolDrain(want); len(missed) > 0 {
 		go func(ms []peers.Message) {
+			s.busy.RLock()
+			defer s.busy.RUnlock()
 			for _, m := range ms {
 				s.notifyMessage(m, true)
 			}
@@ -449,28 +497,35 @@ func (s *server) heartbeat(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tk.C:
-			s.tryReclaim(ctx)
-			cur := s.name()
-			if cur == "" {
-				continue // ephemeral: nothing to keep alive yet
-			}
-			err := s.c.Heartbeat(ctx, cur, s.session, s.paneTitle())
-			if err == nil {
-				continue
-			}
-			if errors.Is(err, peers.ErrNameLost) {
-				s.nameLost(err)
-				continue // stay in the loop: tryReclaim keeps working the repair
-			}
-			// Expired (machine slept past the TTL) or transient: reclaim.
-			if _, cerr := s.c.Claim(ctx, s.peer()); cerr != nil {
-				if errors.Is(cerr, peers.ErrNameTaken) {
-					s.nameLost(cerr)
-					continue
-				}
-				fmt.Fprintf(os.Stderr, "[cp3-mcp] heartbeat %s: %v (reclaim: %v)\n", s.name(), err, cerr)
-			}
+			s.busy.RLock()
+			s.tick(ctx)
+			s.busy.RUnlock()
 		}
+	}
+}
+
+// tick is one heartbeat: try for the wanted name, then keep the held one alive.
+func (s *server) tick(ctx context.Context) {
+	s.tryReclaim(ctx)
+	cur := s.name()
+	if cur == "" {
+		return // ephemeral: nothing to keep alive yet
+	}
+	err := s.c.Heartbeat(ctx, cur, s.session, s.paneTitle())
+	if err == nil {
+		return
+	}
+	if errors.Is(err, peers.ErrNameLost) {
+		s.nameLost(err)
+		return // tryReclaim keeps working the repair on the next tick
+	}
+	// Expired (machine slept past the TTL) or transient: reclaim.
+	if _, cerr := s.c.Claim(ctx, s.peer()); cerr != nil {
+		if errors.Is(cerr, peers.ErrNameTaken) {
+			s.nameLost(cerr)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "[cp3-mcp] heartbeat %s: %v (reclaim: %v)\n", s.name(), err, cerr)
 	}
 }
 
@@ -507,6 +562,8 @@ func (s *server) notifyStartupCollision(name string) {
 // Claude session.
 func (s *server) pushLoop(ctx context.Context, name string) {
 	s.c.Subscribe(ctx, name, func(m peers.Message) {
+		s.busy.RLock()
+		defer s.busy.RUnlock()
 		// Durable FIRST: a message must survive this process dying before
 		// the post lands. The post's own success is the receipt that clears it.
 		spoolAppend(name, m)

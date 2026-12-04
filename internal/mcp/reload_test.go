@@ -1,0 +1,125 @@
+package mcp
+
+import (
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// pipeTransport is a transport on a pipe, which can time out like the socket
+// Claude hands the server, with idle counting how often the hook ran.
+func pipeTransport(t *testing.T) (tr *transport, w *os.File, idle *atomic.Int32) {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Close(); w.Close() })
+	idle = new(atomic.Int32)
+	return &transport{in: r, deadline: r.SetReadDeadline, idle: func() { idle.Add(1) }}, w, idle
+}
+
+// The idle hook is where the server replaces itself, so it must run only
+// when nothing of a request is held: never once part of a line has arrived.
+func TestTransportIsIdleOnlyWithNothingPending(t *testing.T) {
+	tr, w, idle := pipeTransport(t)
+	got := make(chan rpcReq, 4)
+	go func() {
+		for {
+			r, err := tr.read()
+			if err != nil {
+				close(got)
+				return
+			}
+			got <- r
+		}
+	}()
+
+	time.Sleep(2*idleEvery + idleEvery/2)
+	if n := idle.Load(); n < 2 {
+		t.Fatalf("quiet for over two periods: the idle hook ran %d times, want at least 2", n)
+	}
+
+	w.WriteString(`{"jsonrpc":"2.0","id":1,"me`)
+	time.Sleep(idleEvery / 2) // let the half line be read
+	before := idle.Load()
+	time.Sleep(2*idleEvery + idleEvery/2)
+	if n := idle.Load(); n != before {
+		t.Fatalf("half a request was pending and the idle hook ran %d more times", n-before)
+	}
+
+	// The rest of that line and a whole second request arrive in one write.
+	w.WriteString(`thod":"tools/list"}` + "\n" + `{"jsonrpc":"2.0","id":2,"method":"ping"}` + "\n")
+	for _, want := range []string{"tools/list", "ping"} {
+		select {
+		case r := <-got:
+			if r.Method != want {
+				t.Fatalf("got request %q, want %q", r.Method, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("request %q never came out", want)
+		}
+	}
+	w.Close()
+	select {
+	case _, open := <-got:
+		if open {
+			t.Fatal("a request came out of a closed stdin")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("read did not end when stdin closed")
+	}
+}
+
+// A new binary is run only after it has been seen unchanged twice, and one
+// that was refused is left alone until it changes again.
+func TestReloaderWaitsForASettledNewBinary(t *testing.T) {
+	exe := filepath.Join(t.TempDir(), "cp3")
+	write := func(body string) {
+		t.Helper()
+		tmp := exe + ".new"
+		if err := os.WriteFile(tmp, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmp, exe); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("one")
+	born, _ := os.Stat(exe)
+	r := &reloader{exe: exe, born: born}
+	now := time.Now()
+	look := func() bool { now = now.Add(reloadCheckEvery); return r.ready(now) }
+
+	if look() || look() {
+		t.Fatal("ready with the binary it was started from")
+	}
+	if r.ready(now.Add(time.Second)) {
+		t.Fatal("looked again before the check interval")
+	}
+	write("two")
+	if look() {
+		t.Fatal("ready on the first sight of a new binary")
+	}
+	write("two and a half") // still being replaced
+	if look() {
+		t.Fatal("ready on a binary that changed between two looks")
+	}
+	if !look() {
+		t.Fatal("not ready for a new binary seen unchanged twice")
+	}
+	r.refuse("test")
+	if look() || look() {
+		t.Fatal("ready again for a binary that was refused")
+	}
+	write("three")
+	if look() || !look() {
+		t.Fatal("a binary that replaced a refused one should be ready on its second look")
+	}
+	os.Remove(exe)
+	if look() {
+		t.Fatal("ready with no binary on disk")
+	}
+}

@@ -153,6 +153,15 @@ untagged build. `cp3 doctor` reports the version first and warns on `dev`, so
 divergence between machines caused every incident worth writing a postmortem
 about.
 
+A running Claude session picks up a new release without a restart. `cp3 mcp`
+watches the binary it was started from, and when a different one has been in
+place for ten seconds and answers `version`, it replaces itself with it:
+same process, same name, same inbox, and Claude's connection never closes.
+`cp3 peers --json` shows the version each session runs. Install by rename
+(`mv new cp3`), not by writing over the file. `CP3_NO_RELOAD=1` turns it off.
+Sessions on a release from before this one need `/mcp` once to get it; pi,
+opencode and codex sessions do not reload.
+
 ## Design
 
 A durable event log (embedded NATS JetStream) is the entire backend.
