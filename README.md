@@ -49,8 +49,11 @@ Identity is zero-config: a session claims its directory basename
 (`~/projects/pith` → `pith`). Override with `CLAUDE_PEERS_AGENT`, a
 `.cp3-peer-name` file, or `--as`. (`.claude-peers-agent` still works — the
 old name from before the rename — but new markers should use the current
-one.) Names are unique while held; presence expires ~30s after a session
-dies. When a second runtime starts in a directory already held by another
+one.) Names are unique while held. A session that stops answering drops off
+the roster after ~30s but keeps its name for 12 hours, so a laptop that
+sleeps does not lose it to a twin. A session that exits releases the name,
+and one that was killed is replaced at once by the next session on the same
+machine, which can see the process is gone. When a second runtime starts in a directory already held by another
 runtime on the same machine, it claims `<name>-<runtime>` (e.g. `pith-pi`);
 the same runtime twice, or a twin on another machine, still gets the machine
 suffix. A pi session remembers a name given by `CLAUDE_PEERS_AGENT`
@@ -140,10 +143,17 @@ Optional, not installed with cp3:
 ## Operations
 
 ```sh
+cp3 scan                       # a week of the log in ten lines: mail unshown or slow, churn, versions
 cp3 consumers                  # every subscriber: pending, last delivery, active/idle/STALE
 cp3 consumers --reap           # delete detached, empty, idle inboxes (never one holding mail)
 cp3 watch --as security-watch  # long-lived watchers register presence; a dead watcher is visible
 ```
+
+Each Claude session appends what it did and why (claimed, lost or re-claimed
+its name, reconnected, reloaded, exited) to `~/.local/share/cp3/mcp.log` on
+its own machine; message text never goes there. Under tmux 3.9 or newer the
+roster also carries what each agent's terminal reports (`working`, `idle`,
+`done`, `blocked`); elsewhere the state is blank, which means unknown.
 
 ## Fleet versioning
 

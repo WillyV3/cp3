@@ -72,6 +72,8 @@ func main() {
 		cmdPrompt(os.Args[2:])
 	case "doctor":
 		cmdDoctor(os.Args[2:])
+	case "scan":
+		cmdScan()
 	case "serve":
 		cmdServe(os.Args[2:])
 	case "mcp":
@@ -87,7 +89,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: cp3 <serve|send|status|version|prompt|peers|whoami|watch|register|subscribe|consumers|statusline|doctor|setup|run|mcp|opencode|codex> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: cp3 <serve|send|status|version|prompt|peers|whoami|watch|register|subscribe|consumers|statusline|doctor|scan|setup|run|mcp|opencode|codex> [flags]")
 }
 
 // consumerVerdict classifies a consumer's liveness — the check that would have

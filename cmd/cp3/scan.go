@@ -1,0 +1,150 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strings"
+	"time"
+
+	peers "github.com/WillyV3/cp3"
+)
+
+// cmdScan prints what the retained log says about the network's health: one
+// read of the log, the roster and the inboxes, no changes. It answers "is
+// mail arriving, and is anything churning" without a tour of five commands.
+func cmdScan() {
+	c := connect()
+	defer c.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// ponytail: the replay is over when the log goes quiet for two seconds. A
+	// network that never goes that quiet needs a stop at the last sequence.
+	quiet := time.AfterFunc(10*time.Second, cancel)
+	var events []peers.Envelope
+	if err := c.Watch(ctx, true, func(e peers.Envelope) {
+		events = append(events, e)
+		quiet.Reset(2 * time.Second)
+	}); err != nil {
+		fmt.Fprintln(os.Stderr, "scan:", err)
+		os.Exit(1)
+	}
+	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer rcancel()
+	roster, _ := c.Peers(rctx)
+	inboxes, _ := c.Consumers(rctx)
+	writeScan(os.Stdout, events, roster, inboxes, time.Now())
+}
+
+func writeScan(w io.Writer, events []peers.Envelope, roster []peers.Peer, inboxes []peers.ConsumerStatus, now time.Time) {
+	if len(events) == 0 {
+		fmt.Fprintln(w, "the log holds no events")
+		return
+	}
+	at := func(ms int64) string { return time.UnixMilli(ms).Format("Jan 2 15:04") }
+	sent := map[string]peers.Message{}
+	shown := map[string]int64{}
+	var replied, ended int
+	registers, reasons := map[string]int{}, map[string]int{}
+	for _, e := range events {
+		switch e.Type {
+		case peers.EventMessage:
+			var m peers.Message
+			if json.Unmarshal(e.Data, &m) == nil {
+				sent[m.ID] = m
+			}
+		case peers.EventReceipt:
+			var r peers.Receipt
+			if json.Unmarshal(e.Data, &r) != nil {
+				continue
+			}
+			if r.State == "replied" {
+				replied++
+			} else if _, seen := shown[r.ID]; !seen {
+				shown[r.ID] = r.TS
+			}
+		case peers.EventRegister:
+			var p peers.Peer
+			if json.Unmarshal(e.Data, &p) == nil {
+				registers[p.Agent]++
+				reasons[cmp.Or(p.Why, "unstated")]++
+			}
+		case peers.EventDeregister:
+			ended++
+		}
+	}
+	unshown, slow := map[string]int{}, map[string]int{}
+	var waits []int64
+	for id, m := range sent {
+		ts, ok := shown[id]
+		switch {
+		case !ok:
+			unshown[m.To]++
+		case ts-m.TS > (10 * time.Minute).Milliseconds():
+			slow[m.To]++
+		}
+		if ok {
+			waits = append(waits, ts-m.TS)
+		}
+	}
+	slices.Sort(waits)
+	median := "-"
+	if len(waits) > 0 {
+		median = (time.Duration(waits[len(waits)/2]) * time.Millisecond).Round(time.Second).String()
+	}
+	versions, states := map[string]int{}, map[string]int{}
+	for _, p := range roster {
+		versions[cmp.Or(p.Version, "pre-0.6")]++
+		states[cmp.Or(p.State, "unreported")]++
+	}
+	var stale []string
+	for _, cs := range inboxes {
+		if consumerVerdict(cs, now) == "STALE" {
+			stale = append(stale, fmt.Sprintf("%s (%d unread)", strings.TrimPrefix(cs.Name, "inbox-"), cs.Pending))
+		}
+	}
+
+	fmt.Fprintf(w, "log        %s to %s, %d events\n", at(events[0].TS), at(events[len(events)-1].TS), len(events))
+	fmt.Fprintf(w, "messages   %d sent, %d shown (median wait %s), %d answered\n", len(sent), len(waits), median, replied)
+	fmt.Fprintf(w, "unshown    %s\n", tally(unshown))
+	fmt.Fprintf(w, "slow       %s  (shown more than 10m after sending)\n", tally(slow))
+	fmt.Fprintf(w, "registers  %s\n", tally(registers))
+	fmt.Fprintf(w, "  why      %s\n", tally(reasons))
+	fmt.Fprintf(w, "ended      %d sessions said goodbye; the rest of the names lapsed\n", ended)
+	fmt.Fprintf(w, "roster     %d up; cp3 %s; state %s\n", len(roster), names(versions), names(states))
+	fmt.Fprintf(w, "inboxes    %d, stale with mail: %s\n", len(inboxes), cmp.Or(strings.Join(stale, ", "), "none"))
+}
+
+// tally is the total, then names.
+func tally(m map[string]int) string {
+	if len(m) == 0 {
+		return "none"
+	}
+	total := 0
+	for _, n := range m {
+		total += n
+	}
+	return fmt.Sprintf("%d: %s", total, names(m))
+}
+
+// names renders counts largest first, the top five named and the rest counted.
+func names(m map[string]int) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int { return cmp.Or(cmp.Compare(m[b], m[a]), cmp.Compare(a, b)) })
+	parts := []string{}
+	for i, k := range keys {
+		if i == 5 {
+			parts = append(parts, fmt.Sprintf("%d more", len(keys)-5))
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%s %d", k, m[k]))
+	}
+	return strings.Join(parts, ", ")
+}
