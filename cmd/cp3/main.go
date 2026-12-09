@@ -74,6 +74,8 @@ func main() {
 		cmdDoctor(os.Args[2:])
 	case "scan":
 		cmdScan()
+	case "release":
+		cmdRelease(os.Args[2:])
 	case "serve":
 		cmdServe(os.Args[2:])
 	case "mcp":
@@ -89,7 +91,26 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: cp3 <serve|send|status|version|prompt|peers|whoami|watch|register|subscribe|consumers|statusline|doctor|scan|setup|run|mcp|opencode|codex> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: cp3 <serve|send|status|version|prompt|peers|whoami|watch|register|subscribe|consumers|statusline|doctor|scan|release|setup|run|mcp|opencode|codex> [flags]")
+}
+
+// cmdRelease frees a name by hand: its presence and its 12-hour hold. For a
+// name left held by a session that is gone for good, on a machine that cannot
+// be asked. A live holder notices within a heartbeat and takes the name back.
+func cmdRelease(args []string) {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: cp3 release <name>")
+		os.Exit(2)
+	}
+	c := connect()
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := c.Deregister(ctx, args[0]); err != nil {
+		fmt.Fprintln(os.Stderr, "release:", err)
+		os.Exit(1)
+	}
+	fmt.Println("released", args[0])
 }
 
 // consumerVerdict classifies a consumer's liveness — the check that would have

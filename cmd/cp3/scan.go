@@ -9,6 +9,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	peers "github.com/WillyV3/cp3"
@@ -25,9 +26,12 @@ func cmdScan() {
 	// ponytail: the replay is over when the log goes quiet for two seconds. A
 	// network that never goes that quiet needs a stop at the last sequence.
 	quiet := time.AfterFunc(10*time.Second, cancel)
+	var mu sync.Mutex // Watch can return while its handler is still running
 	var events []peers.Envelope
 	if err := c.Watch(ctx, true, func(e peers.Envelope) {
+		mu.Lock()
 		events = append(events, e)
+		mu.Unlock()
 		quiet.Reset(2 * time.Second)
 	}); err != nil {
 		fmt.Fprintln(os.Stderr, "scan:", err)
@@ -35,8 +39,16 @@ func cmdScan() {
 	}
 	rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer rcancel()
-	roster, _ := c.Peers(rctx)
-	inboxes, _ := c.Consumers(rctx)
+	roster, err := c.Peers(rctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scan: roster not read:", err)
+	}
+	inboxes, err := c.Consumers(rctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "scan: inboxes not read:", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
 	writeScan(os.Stdout, events, roster, inboxes, time.Now())
 }
 
@@ -102,9 +114,15 @@ func writeScan(w io.Writer, events []peers.Envelope, roster []peers.Peer, inboxe
 		states[cmp.Or(p.State, "unreported")]++
 	}
 	var stale []string
+	boxes := 0
 	for _, cs := range inboxes {
+		name, ok := strings.CutPrefix(cs.Name, "inbox-")
+		if !ok {
+			continue // a watcher's consumer, this scan's own included
+		}
+		boxes++
 		if consumerVerdict(cs, now) == "STALE" {
-			stale = append(stale, fmt.Sprintf("%s (%d unread)", strings.TrimPrefix(cs.Name, "inbox-"), cs.Pending))
+			stale = append(stale, fmt.Sprintf("%s (%d unread)", name, cs.Pending))
 		}
 	}
 
@@ -114,9 +132,9 @@ func writeScan(w io.Writer, events []peers.Envelope, roster []peers.Peer, inboxe
 	fmt.Fprintf(w, "slow       %s  (shown more than 10m after sending)\n", tally(slow))
 	fmt.Fprintf(w, "registers  %s\n", tally(registers))
 	fmt.Fprintf(w, "  why      %s\n", tally(reasons))
-	fmt.Fprintf(w, "ended      %d sessions said goodbye; the rest of the names lapsed\n", ended)
+	fmt.Fprintf(w, "ended      %d said goodbye; every other name that went away lapsed\n", ended)
 	fmt.Fprintf(w, "roster     %d up; cp3 %s; state %s\n", len(roster), names(versions), names(states))
-	fmt.Fprintf(w, "inboxes    %d, stale with mail: %s\n", len(inboxes), cmp.Or(strings.Join(stale, ", "), "none"))
+	fmt.Fprintf(w, "inboxes    %d, stale with mail: %s\n", boxes, cmp.Or(strings.Join(stale, ", "), "none"))
 }
 
 // tally is the total, then names.

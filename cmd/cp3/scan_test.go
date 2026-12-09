@@ -38,7 +38,7 @@ func TestWriteScan(t *testing.T) {
 	}
 	roster := []peers.Peer{{Agent: "keeper", Version: "0.8.0", State: "working"}, {Agent: "cad-guy", Version: "0.8.0"}}
 	read := now.Add(-85 * time.Hour)
-	inboxes := []peers.ConsumerStatus{{Name: "inbox-oauth", Pending: 2, LastDelivery: &read}, {Name: "inbox-keeper"}}
+	inboxes := []peers.ConsumerStatus{{Name: "inbox-oauth", Pending: 2, LastDelivery: &read}, {Name: "inbox-keeper"}, {Name: "bRlLv4qp", Pending: 9}}
 
 	var out bytes.Buffer
 	writeScan(&out, events, roster, inboxes, now)
@@ -48,7 +48,7 @@ func TestWriteScan(t *testing.T) {
 		"slow       1: cad-guy 1",
 		"registers  3: cad-guy 2, keeper 1",
 		"why      3: lapse 2, unstated 1",
-		"ended      1 sessions",
+		"ended      1 said goodbye",
 		"roster     2 up; cp3 0.8.0 2; state unreported 1, working 1",
 		"inboxes    2, stale with mail: oauth (2 unread)",
 	} {

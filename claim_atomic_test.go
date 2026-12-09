@@ -3,7 +3,8 @@ package peers
 import (
 	"context"
 	"errors"
-	"os/exec"
+	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -136,11 +137,7 @@ func TestADeadHolderIsReplacedOnlyFromItsOwnMachine(t *testing.T) {
 	s := runServer(t)
 	c := newClient(t, s)
 	ctx := context.Background()
-	gone := exec.Command("true")
-	if err := gone.Run(); err != nil {
-		t.Skip("no `true` to make a dead pid from:", err)
-	}
-	killed := Peer{Agent: "astrobot", Session: "s-old", Host: "h-omarchy", PID: gone.Process.Pid}
+	killed := Peer{Agent: "astrobot", Session: "s-old", Host: "h-omarchy", PID: noSuchPID}
 	if _, err := c.Claim(ctx, killed); err != nil {
 		t.Fatal(err)
 	}
@@ -171,10 +168,72 @@ func TestADeadHolderIsReplacedOnlyFromItsOwnMachine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range list {
-		if p.Agent == "astrobot" && (p.Session != restarted.Session || p.State != "working") {
-			t.Fatalf("roster has %+v, want s-new working", p)
+	i := slices.IndexFunc(list, func(p Peer) bool { return p.Agent == "astrobot" })
+	if i < 0 || list[i].Session != restarted.Session || list[i].State != "working" {
+		t.Fatalf("roster has %+v, want astrobot held by s-new, working", list)
+	}
+}
+
+// noSuchPID is above any pid a kernel hands out, so nothing can be running as it.
+const noSuchPID = 1 << 30
+
+// Proof of death, case by case. A holder still heartbeating is displaced only
+// by a session on a machine of the same name; a restart of the machine kills
+// everything from before it, whatever now has the pid.
+func TestWhatCountsAsADeadHolder(t *testing.T) {
+	me := Peer{Host: "h-1", Boot: "boot-2", Machine: "omarchy"}
+	for name, tc := range map[string]struct {
+		holder Peer
+		want   bool
+	}{
+		"its process is gone":                     {Peer{Host: "h-1", Boot: "boot-2", PID: noSuchPID}, true},
+		"its process is running":                  {Peer{Host: "h-1", Boot: "boot-2", PID: os.Getpid()}, false},
+		"the machine restarted, pid since reused": {Peer{Host: "h-1", Boot: "boot-1", PID: os.Getpid()}, true},
+		"another machine":                         {Peer{Host: "h-2", Boot: "boot-2", PID: noSuchPID}, false},
+		"a record from before pids were kept":     {Peer{}, false},
+	} {
+		if got := tc.holder.deadFor(me); got != tc.want {
+			t.Errorf("%s: dead = %v, want %v", name, got, tc.want)
 		}
+	}
+	if (Peer{Host: "h-1", PID: noSuchPID}).deadFor(Peer{}) {
+		t.Error("a claimant that does not know its own machine can prove nothing")
+	}
+}
+
+// A claim that fails must not leave its lease behind. A client older than the
+// lease wins the presence write while this claim holds a fresh lease: the
+// claim reports the name taken, and the name must not stay leased to the loser
+// for twelve hours after the winner is gone.
+func TestAFailedClaimLeavesNoLease(t *testing.T) {
+	s := runServer(t)
+	old, c := newClient(t, s), newClient(t, s)
+	ctx := context.Background()
+	if err := old.Register(ctx, Peer{Agent: "astrobot", Machine: "Mac", Session: "s-old"}); err != nil { // presence only, as 0.7.0 writes it
+		t.Fatal(err)
+	}
+	c.kv = &blindKV{KeyValue: c.kv, err: jetstream.ErrKeyNotFound, blind: 1} // the read that raced the old client's write
+	if _, err := c.Claim(ctx, Peer{Agent: "astrobot", Machine: "omarchy", Session: "s-new"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("want ErrNameTaken, got %v", err)
+	}
+	if e, err := c.leases.Get(ctx, "astrobot"); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("the failed claim left a lease behind: %s (err %v)", e.Value(), err)
+	}
+}
+
+// Two bare `cp3 register`s on different machines have no session id to tell
+// them apart. The second must not read the first's lease as its own.
+func TestASessionWithNoIDMatchesNoLease(t *testing.T) {
+	c := newClient(t, runServer(t))
+	ctx := context.Background()
+	if _, err := c.Claim(ctx, Peer{Agent: "rover", Host: "h-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.kv.Delete(ctx, "rover"); err != nil { // its presence lapses
+		t.Fatal(err)
+	}
+	if _, err := c.Claim(ctx, Peer{Agent: "rover", Host: "h-2"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("a second sessionless claim from another machine: want ErrNameTaken, got %v", err)
 	}
 }
 

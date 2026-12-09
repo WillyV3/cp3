@@ -43,7 +43,7 @@ func (s *server) pane() (title, state string) {
 // paneState keeps a state only if it is one plain word: any program in the
 // pane can set it, and it goes on a roster other agents read.
 func paneState(raw string) string {
-	if len(raw) == 0 || len(raw) > 16 || strings.Trim(raw, "abcdefghijklmnopqrstuvwxyz-") != "" {
+	if len(raw) == 0 || len(raw) > 16 || strings.Trim(raw, "abcdefghijklmnopqrstuvwxyz") != "" {
 		return ""
 	}
 	return raw

@@ -265,6 +265,9 @@ func TestDeliveryStatus(t *testing.T) {
 	}
 
 	// 2. Inbox exists and a session is actively consuming -> DeliveredLive.
+	if _, err := c.Claim(ctx, Peer{Agent: "bob", Session: "s-bob"}); err != nil {
+		t.Fatal(err)
+	}
 	sctx, scancel := context.WithCancel(ctx)
 	go c.Subscribe(sctx, "bob", func(Message) {})
 	waitFor(t, "bob's inbox to start pulling", func() bool {
@@ -273,6 +276,15 @@ func TestDeliveryStatus(t *testing.T) {
 	})
 	if got, err = c.Send(ctx, Message{From: "alice", To: "bob", Content: "live"}); err != nil || got != DeliveredLive {
 		t.Errorf("live consumer: got %q err=%v want %q", got, err, DeliveredLive)
+	}
+
+	// 2b. A suspended laptop: its pull is still outstanding on the server, but
+	// its presence has lapsed. That mail is waiting, not landing.
+	if err := c.kv.Delete(ctx, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = c.Send(ctx, Message{From: "alice", To: "bob", Content: "asleep"}); err != nil || got != Queued {
+		t.Errorf("pulling but not present: got %q err=%v want %q", got, err, Queued)
 	}
 
 	// 3. Same inbox after the session goes away -> Queued, NOT NoInbox: the
@@ -646,10 +658,16 @@ func TestQueuedNote(t *testing.T) {
 		t.Fatalf("send: %v, %v; want queued", st, err)
 	}
 	held := c.QueuedNote(ctx, "oauth")
-	for _, want := range []string{"held by a session on Mac that last checked in 0s ago", "has never been read", "dropped after 7 days"} {
+	for _, want := range []string{"its session on Mac is up", "has never been read", "dropped after 7 days"} {
 		if !strings.Contains(held, want) {
 			t.Errorf("note %q lacks %q", held, want)
 		}
+	}
+	if err := c.kv.Delete(ctx, "oauth"); err != nil { // asleep: presence lapses, the lease stays
+		t.Fatal(err)
+	}
+	if asleep := c.QueuedNote(ctx, "oauth"); !strings.Contains(asleep, "held by a session on Mac that is not answering") {
+		t.Errorf("while the holder sleeps: %q", asleep)
 	}
 	if err := c.Deregister(ctx, "oauth"); err != nil {
 		t.Fatal(err)

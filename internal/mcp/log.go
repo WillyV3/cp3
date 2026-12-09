@@ -11,9 +11,19 @@ import (
 // Code keeps a server's stderr only from its first moments, so the file is
 // the record of why a session lost, re-claimed or replaced something. Lines
 // name messages by id and never carry their text.
+//
+// The file comes first: a write to a stderr whose reader has gone ends the
+// process on SIGPIPE, and the line must be on disk by then.
 func logf(format string, a ...any) {
 	line := "[cp3-mcp] " + fmt.Sprintf(format, a...)
+	record(line)
 	fmt.Fprintln(os.Stderr, line)
+}
+
+// record appends one line to the log file only. The exit paths use it alone:
+// by then Claude may have closed stderr, and a session that dies writing to it
+// never releases its name.
+func record(line string) {
 	path := LogPath()
 	if path == "" || os.MkdirAll(filepath.Dir(path), 0o700) != nil {
 		return

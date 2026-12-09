@@ -146,6 +146,7 @@ Optional, not installed with cp3:
 cp3 scan                       # a week of the log in ten lines: mail unshown or slow, churn, versions
 cp3 consumers                  # every subscriber: pending, last delivery, active/idle/STALE
 cp3 consumers --reap           # delete detached, empty, idle inboxes (never one holding mail)
+cp3 release <name>             # free a name held by a session that is gone for good
 cp3 watch --as security-watch  # long-lived watchers register presence; a dead watcher is visible
 ```
 

@@ -406,13 +406,13 @@ func Run() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
-		logf("exiting on %v", <-sigCh)
+		record(fmt.Sprintf("[cp3-mcp] exiting on %v", <-sigCh))
 		s.release()
 		os.Exit(0)
 	}()
 	logf("serving as %q: session %s, cp3 %s", s.name(), s.session, peers.Version)
 	s.serve(ctx)
-	logf("exiting: Claude closed the connection")
+	record("[cp3-mcp] exiting: Claude closed the connection")
 	s.release()
 }
 
@@ -426,7 +426,7 @@ func (s *server) release() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := s.c.Deregister(ctx, s.name()); err != nil {
-		logf("deregister: %v", err)
+		record(fmt.Sprintf("[cp3-mcp] deregister: %v", err))
 	}
 }
 
