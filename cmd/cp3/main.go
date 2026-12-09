@@ -286,6 +286,9 @@ func cmdSend(args []string) {
 		os.Exit(1)
 	}
 	fmt.Printf("%s · id %s\n", status.Human(*to), m.ID)
+	if status == peers.Queued {
+		fmt.Fprintln(os.Stderr, c.QueuedNote(ctx, *to)) // stderr: scripts read the id off stdout
+	}
 	if status == peers.NoInbox {
 		os.Exit(3) // scripts must be able to detect a message that went nowhere
 	}

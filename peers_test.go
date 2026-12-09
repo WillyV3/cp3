@@ -631,3 +631,30 @@ func TestReplicasRefusedOnASingleServer(t *testing.T) {
 		t.Fatalf("a bad setting must be named, got %v", err)
 	}
 }
+
+// Mail for a peer that is not reading is queued, and "queued" alone hid a
+// peer that never came back for 85 hours. The note says who holds the name,
+// how long the inbox has gone unread, and when the mail is dropped.
+func TestQueuedNote(t *testing.T) {
+	c := newClient(t, runServer(t))
+	ctx := context.Background()
+	if _, err := c.Claim(ctx, Peer{Agent: "oauth", Machine: "Mac", Session: "s-1"}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := c.Send(ctx, Message{From: "astrobot", To: "oauth", Content: "ping"})
+	if err != nil || st != Queued {
+		t.Fatalf("send: %v, %v; want queued", st, err)
+	}
+	held := c.QueuedNote(ctx, "oauth")
+	for _, want := range []string{"held by a session on Mac that last checked in 0s ago", "has never been read", "dropped after 7 days"} {
+		if !strings.Contains(held, want) {
+			t.Errorf("note %q lacks %q", held, want)
+		}
+	}
+	if err := c.Deregister(ctx, "oauth"); err != nil {
+		t.Fatal(err)
+	}
+	if gone := c.QueuedNote(ctx, "oauth"); !strings.Contains(gone, "no session holds that name") {
+		t.Errorf("after the holder left: %q", gone)
+	}
+}

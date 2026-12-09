@@ -794,6 +794,41 @@ func (d DeliveryStatus) Human(to string) string {
 	}
 }
 
+// QueuedNote says what the sender of queued mail needs to know and Queued alone
+// does not: whether anything still holds the name, how long that inbox has
+// gone unread, and when the log drops the message.
+func (c *Client) QueuedNote(ctx context.Context, to string) string {
+	note := "no session holds that name (or its holder runs a cp3 older than 0.8.0)"
+	if leases, err := c.leaseBucket(ctx); err == nil {
+		var h Peer
+		if e, err := leases.Get(ctx, to); err == nil && json.Unmarshal(e.Value(), &h) == nil {
+			note = fmt.Sprintf("the name is held by a session on %s that last checked in %s ago", h.Machine, ago(e.Created()))
+		}
+	}
+	if cons, err := c.js.Consumer(ctx, streamName, "inbox-"+to); err == nil {
+		if last := cons.CachedInfo().Delivered.Last; last != nil {
+			note += fmt.Sprintf("; mail there was last read %s ago", ago(*last))
+		} else {
+			note += "; mail there has never been read"
+		}
+	}
+	return note + fmt.Sprintf("; unread mail is dropped after %d days", int(retentionAge.Hours()/24))
+}
+
+// ago is how long since t, to the precision a person wants: 40s, 12m, 5h, 3d.
+func ago(t time.Time) string {
+	switch d := time.Since(t); {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%dd", int(d.Hours()/24))
+	}
+}
+
 // DeleteInbox removes a durable inbox consumer. Callers must check it holds
 // no undelivered messages first — deleting a consumer discards its backlog.
 func (c *Client) DeleteInbox(ctx context.Context, name string) error {

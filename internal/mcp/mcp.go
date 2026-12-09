@@ -769,6 +769,10 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 		// This string is what every agent on the fleet reads to decide whether
 		// its message landed. It said "queues if offline" unconditionally,
 		// which is the lie that hid the rover bug for two days.
+		if status == peers.Queued {
+			toolText(s.t, id, "%s · id %s\n%s", status.Human(a.To), m.ID, s.c.QueuedNote(ctx, a.To))
+			return
+		}
 		toolText(s.t, id, "%s · id %s", status.Human(a.To), m.ID)
 
 	case "message_status":
