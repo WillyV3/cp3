@@ -480,8 +480,14 @@ func (c *Client) leaseBucket(ctx context.Context) (jetstream.KeyValue, error) {
 // every other machine.
 // ponytail: a pid the OS has since given to another process reads as alive,
 // and the name then waits out the lease (`cp3 release` frees it by hand).
+//
+// The machine's name has to agree as well as its id. The id alone is shared
+// by a cloned disk or a home directory two Macs both mount, and there the
+// holder's pid is missing only because it is another machine's.
+// ponytail: a machine renamed after its session died cannot prove the death
+// either, and that name waits out the lease or `cp3 release`.
 func (p Peer) deadFor(claimant Peer) bool {
-	if claimant.Host == "" || p.Host != claimant.Host || p.PID <= 0 {
+	if claimant.Host == "" || p.Host != claimant.Host || p.Machine != claimant.Machine || p.PID <= 0 {
 		return false
 	}
 	if p.Boot != "" && claimant.Boot != "" && p.Boot != claimant.Boot {
@@ -723,11 +729,12 @@ func (c *Client) Heartbeat(ctx context.Context, agent, session, title, state str
 		return fmt.Errorf("kv update %s (lost race): %w", agent, err)
 	}
 	// The lease is looked at on every beat and written once an hour, so one
-	// deleted under a live holder (a predecessor's late goodbye, `cp3
-	// release`) is back within a heartbeat. A failed write is retried on the
-	// next. A caller with no session id keeps no lease.
+	// that went missing while presence stayed is back within a heartbeat. Its
+	// age is measured between two of the broker's own timestamps: this
+	// machine's clock may be hours off. A failed write is retried on the next
+	// beat. A caller with no session id keeps no lease.
 	if leases, err := c.leaseBucket(ctx); session != "" && err == nil {
-		if e, err := leases.Get(ctx, agent); err != nil || time.Since(e.Created()) > leaseRefresh {
+		if e, err := leases.Get(ctx, agent); err != nil || entry.Created().Sub(e.Created()) > leaseRefresh {
 			c.lease(ctx, p)
 		}
 	}
@@ -741,7 +748,8 @@ func (c *Client) Deregister(ctx context.Context, agent string) error {
 		return err
 	}
 	// Both deletes are tried whatever the first does. A live session whose
-	// records this removes puts them back on its next heartbeat.
+	// records this removes finds its presence gone on its next heartbeat and
+	// claims the name again, unless a waiting session got there first.
 	leases, lerr := c.leaseBucket(ctx)
 	if lerr == nil {
 		lerr = leases.Delete(ctx, agent)

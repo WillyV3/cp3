@@ -2,6 +2,7 @@ package peers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"slices"
@@ -186,10 +187,11 @@ func TestWhatCountsAsADeadHolder(t *testing.T) {
 		holder Peer
 		want   bool
 	}{
-		"its process is gone":                     {Peer{Host: "h-1", Boot: "boot-2", PID: noSuchPID}, true},
-		"its process is running":                  {Peer{Host: "h-1", Boot: "boot-2", PID: os.Getpid()}, false},
-		"the machine restarted, pid since reused": {Peer{Host: "h-1", Boot: "boot-1", PID: os.Getpid()}, true},
-		"another machine":                         {Peer{Host: "h-2", Boot: "boot-2", PID: noSuchPID}, false},
+		"its process is gone":                     {Peer{Host: "h-1", Boot: "boot-2", Machine: "omarchy", PID: noSuchPID}, true},
+		"its process is running":                  {Peer{Host: "h-1", Boot: "boot-2", Machine: "omarchy", PID: os.Getpid()}, false},
+		"the machine restarted, pid since reused": {Peer{Host: "h-1", Boot: "boot-1", Machine: "omarchy", PID: os.Getpid()}, true},
+		"another machine":                         {Peer{Host: "h-2", Boot: "boot-2", Machine: "omarchy", PID: noSuchPID}, false},
+		"a clone of this machine's disk":          {Peer{Host: "h-1", Boot: "boot-2", Machine: "Mac", PID: noSuchPID}, false},
 		"a record from before pids were kept":     {Peer{}, false},
 	} {
 		if got := tc.holder.deadFor(me); got != tc.want {
@@ -237,8 +239,8 @@ func TestASessionWithNoIDMatchesNoLease(t *testing.T) {
 	}
 }
 
-// A lease can be deleted under a live holder: a predecessor's late goodbye,
-// `cp3 release` on the wrong name. The holder must not go on for an hour
+// A lease can go missing while presence stays: a goodbye whose second delete
+// failed, a renewal that never landed. The holder must not go on for an hour
 // believing it has one; a laptop that slept in that hour would lose its name.
 func TestAHeartbeatRestoresALostLease(t *testing.T) {
 	c := newClient(t, runServer(t))
@@ -252,8 +254,9 @@ func TestAHeartbeatRestoresALostLease(t *testing.T) {
 	if err := c.Heartbeat(ctx, "astrobot", "s-1", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := c.leases.Get(ctx, "astrobot"); err != nil {
-		t.Fatalf("after a heartbeat the lease is still gone: %v", err)
+	var h Peer
+	if e, err := c.leases.Get(ctx, "astrobot"); err != nil || json.Unmarshal(e.Value(), &h) != nil || h.Session != "s-1" {
+		t.Fatalf("after a heartbeat the lease is not s-1's again: %+v (err %v)", h, err)
 	}
 }
 
