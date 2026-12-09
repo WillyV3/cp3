@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -94,9 +95,10 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "usage: cp3 <serve|send|status|version|prompt|peers|whoami|watch|register|subscribe|consumers|statusline|doctor|scan|release|setup|run|mcp|opencode|codex> [flags]")
 }
 
-// cmdRelease frees a name by hand: its presence and its 12-hour hold. For a
-// name left held by a session that is gone for good, on a machine that cannot
-// be asked. A live holder notices within a heartbeat and takes the name back.
+// cmdRelease frees a name by hand: its 12-hour hold. For a name left held by
+// a session that is gone for good, on a machine that cannot be asked. A name
+// whose holder is still heartbeating is refused: freeing it would hand it to
+// whichever session is waiting for it.
 func cmdRelease(args []string) {
 	if len(args) != 1 {
 		fmt.Fprintln(os.Stderr, "usage: cp3 release <name>")
@@ -106,6 +108,15 @@ func cmdRelease(args []string) {
 	defer c.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	roster, err := c.Peers(ctx)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "release:", err)
+		os.Exit(1)
+	}
+	if i := slices.IndexFunc(roster, func(p peers.Peer) bool { return p.Agent == args[0] }); i >= 0 {
+		fmt.Fprintf(os.Stderr, "release: %s is held by a live session on %s; end that session instead\n", args[0], roster[i].Machine)
+		os.Exit(1)
+	}
 	if err := c.Deregister(ctx, args[0]); err != nil {
 		fmt.Fprintln(os.Stderr, "release:", err)
 		os.Exit(1)
