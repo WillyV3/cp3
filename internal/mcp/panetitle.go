@@ -17,23 +17,36 @@ import (
 // marker, or a title that only echoes a name the caller already has. "" is the
 // right answer for those: Heartbeat writes it through, so a title that goes
 // stale clears itself within one interval.
-func (s *server) paneTitle() string {
+//
+// state is what the program in the pane says it is doing (tmux 3.9's
+// pane_program_state: "working", "idle", "done", "blocked", "error"). An older
+// tmux expands the unknown format to nothing, which is the right answer there.
+func (s *server) pane() (title, state string) {
 	pane := os.Getenv("TMUX_PANE")
 	if pane == "" {
-		return "" // not under tmux: nothing to harvest, not an error
+		return "", "" // not under tmux: nothing to harvest, not an error
 	}
-	// One exec for both fields — the session name is needed to spot echoes and
+	// One exec for all three — the session name is needed to spot echoes and
 	// is not otherwise known here.
 	out, err := exec.Command("tmux", "display-message", "-p", "-t", pane,
-		"#{session_name}\t#{pane_title}").Output()
+		"#{session_name}\t#{pane_program_state}\t#{pane_title}").Output()
 	if err != nil {
-		return "" // tmux died, pane closed, server unreachable: all just "no title"
+		return "", "" // tmux died, pane closed, server unreachable: all just "no title"
 	}
-	sess, raw, ok := strings.Cut(strings.TrimRight(string(out), "\n"), "\t")
-	if !ok {
+	f := strings.SplitN(strings.TrimRight(string(out), "\n"), "\t", 3)
+	if len(f) != 3 {
+		return "", ""
+	}
+	return harvestTitle(f[2], s.name(), f[0]), paneState(f[1])
+}
+
+// paneState keeps a state only if it is one plain word: any program in the
+// pane can set it, and it goes on a roster other agents read.
+func paneState(raw string) string {
+	if len(raw) == 0 || len(raw) > 16 || strings.Trim(raw, "abcdefghijklmnopqrstuvwxyz-") != "" {
 		return ""
 	}
-	return harvestTitle(raw, s.name(), sess)
+	return raw
 }
 
 // harvestTitle is the whole policy, kept pure so it can be tested without tmux.

@@ -11,6 +11,9 @@ nothing is lost, every consumer sees everything, new tools replay history.
 - **KV bucket `PEERS_PRESENCE`** — key = agent name, TTL 30s. Heartbeat
   refreshes the key; present = online, expired = gone. No offline state to
   manage.
+- **KV bucket `PEERS_NAMES`** — key = agent name, TTL 12h, renewed hourly by
+  the holder. Presence says who is awake; this says whose the name is. A claim
+  needs both free, or proof the holder is dead: same machine, process gone.
 
 `cp3 serve` runs the server in-process. Clients auto-start it on localhost
 when nothing is listening; remote URLs never auto-start.

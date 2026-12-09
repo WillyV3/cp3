@@ -147,10 +147,10 @@ func claimIdentity(ctx context.Context, c *peers.Client, p peers.Peer, source st
 			return p.Agent
 		}
 		if errors.Is(err, peers.ErrNameTaken) {
-			fmt.Fprintf(os.Stderr, "[cp3-mcp] name %q held by session %s on %s; running ephemeral (pick another with --as or CLAUDE_PEERS_AGENT)\n",
+			logf("name %q held by session %s on %s; running ephemeral (pick another with --as or CLAUDE_PEERS_AGENT)",
 				p.Agent, holder.Session, holder.Machine)
 		} else {
-			fmt.Fprintln(os.Stderr, "[cp3-mcp] claim:", err)
+			logf("claim: %v", err)
 		}
 		return ""
 	}
@@ -170,11 +170,11 @@ func claimIdentity(ctx context.Context, c *peers.Client, p peers.Peer, source st
 	// common cause is the same synced project dir open on two machines.
 	actual, err := c.ClaimWithFallback(ctx, p)
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "[cp3-mcp] claim:", err)
+		logf("claim: %v", err)
 		return ""
 	}
 	if actual.Agent != p.Agent {
-		fmt.Fprintf(os.Stderr, "[cp3-mcp] name %q taken; running as %q\n", p.Agent, actual.Agent)
+		logf("name %q taken; running as %q", p.Agent, actual.Agent)
 	}
 	return actual.Agent
 }
@@ -255,11 +255,11 @@ func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv)
 			if prev == "" {
 				prev = st.Wanted
 			}
-			p := s.peer()
+			p := s.peer("resume")
 			p.Agent = prev
 			if _, err := c.Claim(ctx, p); err == nil {
 				s.me = prev
-				fmt.Fprintf(os.Stderr, "[cp3-mcp] resumed session identity %q\n", prev)
+				logf("resumed session identity %q", prev)
 			} else {
 				// The remembered name is unavailable ON THIS BROKER. State
 				// written while connected elsewhere (a stray local server, a
@@ -268,7 +268,7 @@ func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv)
 				// fresh claim beats sitting nameless: an agent nobody can
 				// address is indistinguishable from a broken network, which
 				// is precisely how the xps island hid for two hours.
-				fmt.Fprintf(os.Stderr, "[cp3-mcp] remembered identity %q unavailable here (%v); claiming fresh\n", prev, err)
+				logf("remembered identity %q unavailable here (%v); claiming fresh", prev, err)
 				name, source := peers.ResolveIdentity(e.cwd, e.asName)
 				name, source = preferTeammateName(name, source)
 				if name != "" {
@@ -281,10 +281,10 @@ func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv)
 			name, source = preferTeammateName(name, source)
 			s.configured = name
 			s.me = name
-			s.me = claimIdentity(ctx, c, s.peer(), source)
+			s.me = claimIdentity(ctx, c, s.peer("start"), source)
 		}
 	} else {
-		fmt.Fprintln(os.Stderr, "[cp3-mcp] ephemeral: send-only, no presence")
+		logf("ephemeral: send-only, no presence")
 	}
 	s.writeState() // statusline reads identity by claude-pid, not by cwd
 
@@ -313,21 +313,21 @@ func Run() {
 	var c *peers.Client
 	err := patientIfReloaded(func() (err error) { c, err = boot.Connect(); return })
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "[cp3-mcp] connect:", err)
+		logf("connect: %v", err)
 		os.Exit(1)
 	}
 	defer c.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	if err := patientIfReloaded(func() error { return c.Setup(ctx) }); err != nil {
-		fmt.Fprintln(os.Stderr, "[cp3-mcp] setup:", err)
+		logf("setup: %v", err)
 		os.Exit(1)
 	}
 
 	cwd, _ := os.Getwd()
 	parentPID := os.Getppid()
 	if old := yieldOlderSibling(parentPID); old != 0 {
-		fmt.Fprintf(os.Stderr, "[cp3-mcp] stopped stale server pid %d left by this Claude session's earlier connection\n", old)
+		logf("stopped stale server pid %d left by this Claude session's earlier connection", old)
 	}
 	ephemeralWhy := headlessReason(os.Getenv, parentArgs(parentPID))
 	inbox, hasInbox := InboxFromEnv()
@@ -337,7 +337,7 @@ func Run() {
 		ephemeralWhy = "no CLAUDE_CODE_MESSAGING_SOCKET (Claude Code too old to receive peer mail)"
 	}
 	if ephemeralWhy != "" {
-		fmt.Fprintf(os.Stderr, "[cp3-mcp] ephemeral: %s — send and list only, no name, no presence\n", ephemeralWhy)
+		logf("ephemeral: %s — send and list only, no name, no presence", ephemeralWhy)
 	}
 	s, missed := newServer(ctx, c, newTransport(), sessionEnv{
 		cwd:       cwd,
@@ -393,9 +393,9 @@ func Run() {
 		if n := s.name(); n != "" {
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			defer rcancel()
-			if _, err := s.c.Claim(rctx, s.peer()); err == nil {
+			if _, err := s.c.Claim(rctx, s.peer("reconnect")); err == nil {
 				s.writeState()
-				fmt.Fprintf(os.Stderr, "[cp3-mcp] reconnected, presence re-asserted for %q\n", n)
+				logf("reconnected, presence re-asserted for %q", n)
 			}
 		}
 	})
@@ -406,11 +406,13 @@ func Run() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
-		<-sigCh
+		logf("exiting on %v", <-sigCh)
 		s.release()
 		os.Exit(0)
 	}()
+	logf("serving as %q: session %s, cp3 %s", s.name(), s.session, peers.Version)
 	s.serve(ctx)
+	logf("exiting: Claude closed the connection")
 	s.release()
 }
 
@@ -424,7 +426,7 @@ func (s *server) release() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := s.c.Deregister(ctx, s.name()); err != nil {
-		fmt.Fprintln(os.Stderr, "[cp3-mcp] deregister:", err)
+		logf("deregister: %v", err)
 	}
 }
 
@@ -451,7 +453,8 @@ func (s *server) tryReclaim(ctx context.Context) {
 	if want == "" || cur == want {
 		return
 	}
-	p := peers.Peer{Agent: want, Machine: s.machine, Cwd: s.cwd, Session: s.session, Runtime: "claude"}
+	p := s.peer("reclaim")
+	p.Agent = want
 	if _, err := s.c.Claim(ctx, p); err != nil {
 		return // still held; try again next tick
 	}
@@ -481,12 +484,13 @@ func (s *server) tryReclaim(ctx context.Context) {
 			}
 		}(missed)
 	}
-	fmt.Fprintf(os.Stderr, "[cp3-mcp] reclaimed %q (was %q)\n", want, old)
+	logf("reclaimed %q (was %q)", want, old)
 	s.notice(fmt.Sprintf("Identity repaired: you are now %q (the name freed up; %s). No action needed.", want, was))
 }
 
-func (s *server) peer() peers.Peer {
-	return peers.Peer{Agent: s.name(), Machine: s.machine, Cwd: s.cwd, Session: s.session, Runtime: "claude"}
+// peer is this session's record for a claim; why says what prompted it.
+func (s *server) peer(why string) peers.Peer {
+	return peers.Peer{Agent: s.name(), Machine: s.machine, Cwd: s.cwd, Session: s.session, Runtime: "claude", Why: why}
 }
 
 func (s *server) heartbeat(ctx context.Context) {
@@ -511,7 +515,8 @@ func (s *server) tick(ctx context.Context) {
 	if cur == "" {
 		return // ephemeral: nothing to keep alive yet
 	}
-	err := s.c.Heartbeat(ctx, cur, s.session, s.paneTitle())
+	title, state := s.pane()
+	err := s.c.Heartbeat(ctx, cur, s.session, title, state)
 	if err == nil {
 		return
 	}
@@ -520,13 +525,15 @@ func (s *server) tick(ctx context.Context) {
 		return // tryReclaim keeps working the repair on the next tick
 	}
 	// Expired (machine slept past the TTL) or transient: reclaim.
-	if _, cerr := s.c.Claim(ctx, s.peer()); cerr != nil {
+	if _, cerr := s.c.Claim(ctx, s.peer("lapse")); cerr != nil {
 		if errors.Is(cerr, peers.ErrNameTaken) {
 			s.nameLost(cerr)
 			return
 		}
-		fmt.Fprintf(os.Stderr, "[cp3-mcp] heartbeat %s: %v (reclaim: %v)\n", s.name(), err, cerr)
+		logf("heartbeat %s: %v (reclaim: %v)", s.name(), err, cerr)
+		return
 	}
+	logf("presence for %q had lapsed (%v); claimed it again", cur, err)
 }
 
 // nameLost stops inbox consumption (two sessions draining one durable inbox
@@ -544,7 +551,7 @@ func (s *server) nameLost(cause error) {
 	lost := s.name()
 	s.setName("") // ephemeral until tryReclaim wins the name back
 	s.writeState()
-	fmt.Fprintf(os.Stderr, "[cp3-mcp] NAME LOST: %v — inbox consumption stopped\n", cause)
+	logf("NAME LOST: %v — inbox consumption stopped", cause)
 	s.notice(fmt.Sprintf("Your peer name %q is now held by another session (%v). You have stopped receiving peer messages to avoid splitting the inbox. You can still send. No action needed: this session keeps watching and will re-claim the name automatically the moment it frees.", lost, cause))
 }
 
@@ -574,7 +581,7 @@ func (s *server) pushLoop(ctx context.Context, name string) {
 // notice tells the session something about its own cp3 state.
 func (s *server) notice(text string) {
 	if err := s.post("[cp3] " + text); err != nil {
-		fmt.Fprintln(os.Stderr, "[cp3-mcp] notice not delivered:", err)
+		logf("notice not delivered: %v", err)
 	}
 }
 
@@ -593,7 +600,7 @@ func (s *server) notifyMessage(m peers.Message, replay bool) {
 		}
 	}
 	if err := s.post(peerMessageText(m, from, replay)); err != nil {
-		fmt.Fprintf(os.Stderr, "[cp3-mcp] message %s from %s not delivered: %v\n", m.ID, m.From, err)
+		logf("message %s from %s not delivered: %v", m.ID, m.From, err)
 		s.mu.Lock()
 		s.unread = append(s.unread, m)
 		s.mu.Unlock()
@@ -606,7 +613,7 @@ func (s *server) notifyMessage(m peers.Message, replay bool) {
 // shown records the receipt a sender can look up with message_status.
 func (s *server) shown(ctx context.Context, m peers.Message) {
 	if err := s.c.Shown(ctx, m, s.name()); err != nil {
-		fmt.Fprintf(os.Stderr, "[cp3-mcp] receipt for %s not recorded: %v\n", m.ID, err)
+		logf("receipt for %s not recorded: %v", m.ID, err)
 	}
 }
 
@@ -737,6 +744,9 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 			if p.Title != "" {
 				fmt.Fprintf(&b, "  Terminal: %s\n", p.Title)
 			}
+			if p.State != "" {
+				fmt.Fprintf(&b, "  State: %s\n", p.State)
+			}
 		}
 		toolText(s.t, id, "%s", b.String())
 
@@ -826,7 +836,8 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 			toolErr(s.t, id, "invalid agent name")
 			return
 		}
-		p := peers.Peer{Agent: a.Name, Machine: s.machine, Cwd: s.cwd, Session: s.session, Runtime: "claude"}
+		p := s.peer("asked")
+		p.Agent = a.Name
 		if holder, err := s.c.Claim(ctx, p); err == peers.ErrNameTaken {
 			toolErr(s.t, id, "name %q already held by session %s on %s", a.Name, holder.Session, holder.Machine)
 			return

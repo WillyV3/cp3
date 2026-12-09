@@ -3,6 +3,7 @@ package peers
 import (
 	"context"
 	"errors"
+	"os/exec"
 	"sync"
 	"testing"
 	"time"
@@ -62,24 +63,32 @@ func TestClaimNeverOverwritesALiveHolder(t *testing.T) {
 			if tc.wantTaken && (got == nil || got.Session != holder.Session) {
 				t.Fatalf("the holder reported is %+v, want omarchy's session", got)
 			}
-			if err := owner.Heartbeat(ctx, holder.Agent, holder.Session, ""); err != nil {
+			if err := owner.Heartbeat(ctx, holder.Agent, holder.Session, "", ""); err != nil {
 				t.Fatalf("the holder lost its name: %v", err)
 			}
 		})
 	}
 }
 
-// The name must still be claimable once it really is free: after its record
-// expired, after its holder released it, and by its own holder again.
+// The name must still be claimable once it really is free: by its own holder
+// again, after its holder released it, and after its lease ran out. Until
+// then a holder that has gone quiet (a laptop asleep past the presence TTL)
+// keeps it: from another machine, silence is not death.
 func TestClaimTakesAFreeName(t *testing.T) {
 	s := runServer(t)
 	c := newClient(t, s)
 	ctx := context.Background()
-	if _, err := c.js.UpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: presenceKV, TTL: time.Second}); err != nil {
+	if _, err := c.js.UpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: leaseKV, TTL: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	first := Peer{Agent: "astrobot", Machine: "omarchy", Session: "s-1"}
-	second := Peer{Agent: "astrobot", Machine: "Mac", Session: "s-2"}
+	first := Peer{Agent: "astrobot", Machine: "omarchy", Session: "s-1", Host: "h-omarchy"}
+	second := Peer{Agent: "astrobot", Machine: "Mac", Session: "s-2", Host: "h-mac"}
+	lapse := func() { // what the presence TTL does to a holder that stopped heartbeating
+		t.Helper()
+		if err := c.kv.Delete(ctx, "astrobot"); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	if _, err := c.Claim(ctx, first); err != nil {
 		t.Fatal(err)
@@ -91,12 +100,21 @@ func TestClaimTakesAFreeName(t *testing.T) {
 		t.Fatalf("a held name: want ErrNameTaken, got %v", err)
 	}
 
-	waitFor(t, "the record to expire", func() bool {
-		_, err := c.kv.Get(ctx, "astrobot")
+	lapse()
+	if holder, err := c.Claim(ctx, second); !errors.Is(err, ErrNameTaken) || holder == nil || holder.Session != first.Session {
+		t.Fatalf("a sleeping holder's name: want ErrNameTaken naming s-1, got %+v, %v", holder, err)
+	}
+	if _, err := c.Claim(ctx, first); err != nil {
+		t.Fatalf("the holder waking up: %v", err)
+	}
+
+	lapse()
+	waitFor(t, "the lease to run out", func() bool {
+		_, err := c.leases.Get(ctx, "astrobot")
 		return errors.Is(err, jetstream.ErrKeyNotFound)
 	})
 	if _, err := c.Claim(ctx, second); err != nil {
-		t.Fatalf("after expiry: %v", err)
+		t.Fatalf("after the lease ran out: %v", err)
 	}
 
 	if err := c.Deregister(ctx, "astrobot"); err != nil {
@@ -105,8 +123,58 @@ func TestClaimTakesAFreeName(t *testing.T) {
 	if _, err := c.Claim(ctx, first); err != nil {
 		t.Fatalf("after a release: %v", err)
 	}
-	if err := c.Heartbeat(ctx, "astrobot", first.Session, ""); err != nil {
+	if err := c.Heartbeat(ctx, "astrobot", first.Session, "", ""); err != nil {
 		t.Fatalf("heartbeat after claiming a released name: %v", err)
+	}
+}
+
+// A session that was killed leaves its name held. A new session on the same
+// machine can see that the process is gone and takes the name at once, even
+// while the dead one's presence is still on the roster. A session anywhere
+// else cannot know, and waits.
+func TestADeadHolderIsReplacedOnlyFromItsOwnMachine(t *testing.T) {
+	s := runServer(t)
+	c := newClient(t, s)
+	ctx := context.Background()
+	gone := exec.Command("true")
+	if err := gone.Run(); err != nil {
+		t.Skip("no `true` to make a dead pid from:", err)
+	}
+	killed := Peer{Agent: "astrobot", Session: "s-old", Host: "h-omarchy", PID: gone.Process.Pid}
+	if _, err := c.Claim(ctx, killed); err != nil {
+		t.Fatal(err)
+	}
+
+	elsewhere := Peer{Agent: "astrobot", Session: "s-far", Host: "h-mac"}
+	if _, err := c.Claim(ctx, elsewhere); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("from another machine: want ErrNameTaken, got %v", err)
+	}
+	alive := Peer{Agent: "keeper", Session: "s-up", Host: "h-omarchy"} // PID defaults to this process
+	if _, err := c.Claim(ctx, alive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Claim(ctx, Peer{Agent: "keeper", Session: "s-twin", Host: "h-omarchy"}); !errors.Is(err, ErrNameTaken) {
+		t.Fatalf("a live holder on this machine: want ErrNameTaken, got %v", err)
+	}
+
+	restarted := Peer{Agent: "astrobot", Session: "s-new", Host: "h-omarchy"}
+	if _, err := c.Claim(ctx, restarted); err != nil {
+		t.Fatalf("from the dead holder's machine: %v", err)
+	}
+	if err := c.Heartbeat(ctx, "astrobot", killed.Session, "", ""); !errors.Is(err, ErrNameLost) {
+		t.Fatalf("the replaced session's heartbeat: want ErrNameLost, got %v", err)
+	}
+	if err := c.Heartbeat(ctx, "astrobot", restarted.Session, "", "working"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := c.Peers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list {
+		if p.Agent == "astrobot" && (p.Session != restarted.Session || p.State != "working") {
+			t.Fatalf("roster has %+v, want s-new working", p)
+		}
 	}
 }
 

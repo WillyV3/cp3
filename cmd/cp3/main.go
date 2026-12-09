@@ -107,7 +107,7 @@ func consumerVerdict(cs peers.ConsumerStatus, now time.Time) string {
 // register). Losing the name to another session is fatal-loud: a silent
 // zombie holder is exactly the flapping bug this exists to prevent.
 func heartbeatOrDie(ctx context.Context, c *peers.Client, agent, session string) {
-	err := c.Heartbeat(ctx, agent, session, "")
+	err := c.Heartbeat(ctx, agent, session, "", "")
 	if err == nil {
 		return
 	}
@@ -366,9 +366,9 @@ func waitFor(c *peers.Client, agent string, timeout time.Duration) (peers.Peer, 
 // rosterRow is one line of `cp3 peers --json`.
 //
 // LastMailSecs is when this inbox last RECEIVED mail — it is NOT "last active".
-// cp3 has no busy/idle signal at all; it knows presence and inbox depth and
-// nothing about what the agent is doing. Named for what it measures so no
-// caller renders it as activity.
+// Named for what it measures so no caller renders it as activity. State is the
+// activity signal, and only where the peer's terminal reports one (tmux 3.9):
+// empty means unknown, never idle.
 type rosterRow struct {
 	Name         string `json:"name"`
 	Up           bool   `json:"up"`
@@ -378,6 +378,7 @@ type rosterRow struct {
 	Runtime      string `json:"runtime,omitempty"`
 	Summary      string `json:"summary,omitempty"`
 	Title        string `json:"title,omitempty"`
+	State        string `json:"state,omitempty"`
 	Version      string `json:"version,omitempty"`
 	LastMailSecs *int64 `json:"last_mail_secs,omitempty"`
 }
@@ -392,7 +393,7 @@ func rosterJSON(list []peers.Peer, cons []peers.ConsumerStatus, now time.Time) [
 	rows := map[string]*rosterRow{}
 	for _, p := range list {
 		rows[p.Agent] = &rosterRow{
-			Name: p.Agent, Up: true, Machine: p.Machine, Cwd: p.Cwd, Runtime: p.Runtime, Summary: p.Summary, Title: p.Title, Version: p.Version,
+			Name: p.Agent, Up: true, Machine: p.Machine, Cwd: p.Cwd, Runtime: p.Runtime, Summary: p.Summary, Title: p.Title, State: p.State, Version: p.Version,
 		}
 	}
 	for _, cs := range cons {
@@ -472,13 +473,14 @@ func writePeers(out io.Writer, list []peers.Peer, verbose bool) {
 	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	defer w.Flush()
 	row := func(p peers.Peer) {
-		cols := []string{p.Agent, cmp.Or(p.Runtime, "-"), p.Machine, p.Cwd}
+		// State goes after the columns scripts already read by position.
+		cols := []string{p.Agent, cmp.Or(p.Runtime, "-"), p.Machine, p.Cwd, cmp.Or(p.State, "-")}
 		if verbose {
 			cols = append(cols, cmp.Or(p.Version, "-"))
 		}
 		fmt.Fprintln(w, strings.Join(cols, "\t"))
 	}
-	row(peers.Peer{Agent: "AGENT", Runtime: "RUNTIME", Machine: "MACHINE", Cwd: "CWD", Version: "CP3"})
+	row(peers.Peer{Agent: "AGENT", Runtime: "RUNTIME", Machine: "MACHINE", Cwd: "CWD", State: "STATE", Version: "CP3"})
 	for _, p := range list {
 		row(p)
 	}

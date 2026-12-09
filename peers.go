@@ -16,6 +16,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/nats-io/nats.go"
@@ -27,6 +30,9 @@ const (
 	subjectAll   = "peers.>"
 	presenceKV   = "PEERS_PRESENCE"
 	presenceTTL  = 30 * time.Second
+	leaseKV      = "PEERS_NAMES"
+	leaseTTL     = 12 * time.Hour // how long a name stays its holder's after the holder was last heard from
+	leaseRefresh = time.Hour
 	maxMsgSize   = 64 * 1024
 	retentionAge = 7 * 24 * time.Hour
 	maxBytes     = 1 << 30            // 1GiB hard cap — drop oldest before disk fills
@@ -79,7 +85,18 @@ type Peer struct {
 	Title string `json:"title,omitempty"`
 	// Version is the cp3 build holding this name. Debugging only.
 	Version string `json:"version,omitempty"`
-	TS      int64  `json:"ts"`
+	// Host and PID say which process holds the name, so a session on the same
+	// machine can tell a dead holder from a sleeping one. Host is hostID, not
+	// Machine: a Mac's hostname changes with the network it is on.
+	Host string `json:"host,omitempty"`
+	PID  int    `json:"pid,omitempty"`
+	// State is what the agent's terminal says it is doing ("working", "idle",
+	// "done", "blocked", "error"), or "" where nothing reports it.
+	State string `json:"state,omitempty"`
+	// Why is the reason for this registration ("start", "reconnect", "lapse",
+	// "reclaim"), for whoever reads the log after an incident.
+	Why string `json:"why,omitempty"`
+	TS  int64  `json:"ts"`
 }
 
 // Message is a peer-to-peer message payload.
@@ -111,9 +128,11 @@ func (m Message) ReplyClause() string {
 
 // Client wraps a NATS connection + JetStream + the presence KV.
 type Client struct {
-	nc *nats.Conn
-	js jetstream.JetStream
-	kv jetstream.KeyValue
+	nc     *nats.Conn
+	js     jetstream.JetStream
+	kv     jetstream.KeyValue
+	leases jetstream.KeyValue
+	leased atomic.Int64 // when this client last wrote its name lease (unix nanos)
 }
 
 // ConnectFromEnv dials using NATS_URL (default nats://127.0.0.1:4222), NATS_CREDS
@@ -265,6 +284,15 @@ func (c *Client) Setup(ctx context.Context) error {
 		return fmt.Errorf("create kv: %w", err)
 	}
 	c.kv = kv
+	// A bucket of its own: every client resets the presence bucket's TTL on
+	// start, so a longer one there would not survive an older client.
+	if c.leases, err = c.js.CreateOrUpdateKeyValue(ctx, jetstream.KeyValueConfig{
+		Bucket:   leaseKV,
+		TTL:      leaseTTL,
+		Replicas: replicas,
+	}); err != nil {
+		return fmt.Errorf("create lease kv: %w", err)
+	}
 	return nil
 }
 
@@ -382,6 +410,82 @@ func (c *Client) writePresence(ctx context.Context, p Peer, write func(kv jetstr
 // ErrNameTaken is returned by Claim when a live session already holds the name.
 var ErrNameTaken = errors.New("agent name already held")
 
+// lease takes or renews p's hold on its name. ErrNameTaken comes with the
+// holder; jetstream.ErrKeyExists means another claim got there between the
+// read and the write, and the caller should look again.
+func (c *Client) lease(ctx context.Context, p Peer) (*Peer, error) {
+	kv, err := c.leaseBucket(ctx)
+	if err != nil {
+		return nil, err
+	}
+	val, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("marshal peer: %w", err)
+	}
+	entry, err := kv.Get(ctx, p.Agent)
+	switch {
+	case errors.Is(err, jetstream.ErrKeyNotFound):
+		_, err = kv.Create(ctx, p.Agent, val)
+	case err != nil:
+		return nil, fmt.Errorf("lease get %s: %w", p.Agent, err)
+	default:
+		var holder Peer
+		if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session && !holder.deadOn(p.Host) {
+			return &holder, ErrNameTaken
+		}
+		_, err = kv.Update(ctx, p.Agent, val, entry.Revision())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("lease %s: %w", p.Agent, err)
+	}
+	c.leased.Store(time.Now().UnixNano())
+	return nil, nil
+}
+
+func (c *Client) leaseBucket(ctx context.Context) (jetstream.KeyValue, error) {
+	if c.leases != nil {
+		return c.leases, nil
+	}
+	kv, err := c.js.KeyValue(ctx, leaseKV)
+	if err != nil {
+		return nil, fmt.Errorf("bind lease kv: %w", err)
+	}
+	c.leases = kv
+	return kv, nil
+}
+
+// deadOn reports whether p's process ran on the machine with this host id and
+// is gone. False whenever that cannot be known, which is every other machine.
+// ponytail: a pid the OS has since given to another process reads as alive,
+// and the name then waits out the lease.
+func (p Peer) deadOn(host string) bool {
+	if host == "" || p.Host != host || p.PID <= 0 {
+		return false
+	}
+	return errors.Is(syscall.Kill(p.PID, 0), syscall.ESRCH)
+}
+
+// hostID names this machine for one question: is a name's holder a process
+// here. It is a random id kept in the data directory, not the hostname.
+// ponytail: machines that share a home directory share the id.
+var hostID = sync.OnceValue(func() string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	path := filepath.Join(home, ".local", "share", "cp3", "host-id")
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return ""
+	}
+	// Create-if-absent, then read: two first runs at once must agree.
+	if f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		f.WriteString(NewID() + "\n")
+		f.Close()
+	}
+	b, _ := os.ReadFile(path)
+	return strings.TrimSpace(string(b))
+})
+
 // Claim registers p only if the name is free (or already held by p's own
 // session). Returns ErrNameTaken + the current holder otherwise.
 //
@@ -392,7 +496,12 @@ var ErrNameTaken = errors.New("agent name already held")
 // used to be a blind Put, and a Mac waking from sleep took "astrobot" from
 // the session that held it.
 //
-// A dead holder's record expires in one TTL (30s), then the name frees.
+// Presence says who is awake; the name is held by a lease that outlives it.
+// A holder that stops answering (a laptop asleep) keeps its name for
+// leaseTTL. Only its own machine can call it dead sooner: a claimant there
+// sees that the holder's process is gone and takes the name at once. From
+// anywhere else, silence is not death. Clients older than 0.8.0 know nothing
+// of the lease and can still take a name whose presence has lapsed.
 func (c *Client) Claim(ctx context.Context, p Peer) (*Peer, error) {
 	kv, err := c.kvBucket(ctx)
 	if err != nil {
@@ -400,6 +509,12 @@ func (c *Client) Claim(ctx context.Context, p Peer) (*Peer, error) {
 	}
 	if p.TS == 0 {
 		p.TS = nowMillis()
+	}
+	if p.PID == 0 {
+		p.PID = os.Getpid()
+	}
+	if p.Host == "" {
+		p.Host = hostID()
 	}
 	// Each pass reads the name and writes against what it read. A write that
 	// loses to someone else's reads again; three losses in a row is an error.
@@ -416,13 +531,18 @@ func (c *Client) Claim(ctx context.Context, p Peer) (*Peer, error) {
 			return nil, fmt.Errorf("kv get %s: %w", p.Agent, err)
 		default:
 			var holder Peer
-			if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session {
+			if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session && !holder.deadOn(p.Host) {
 				return &holder, ErrNameTaken
 			}
 			write = func(kv jetstream.KeyValue, val []byte) error {
 				_, err := kv.Update(ctx, p.Agent, val, entry.Revision())
 				return err
 			}
+		}
+		if holder, err := c.lease(ctx, p); errors.Is(err, jetstream.ErrKeyExists) {
+			continue
+		} else if err != nil {
+			return holder, err
 		}
 		if _, err := c.ensureInbox(ctx, p.Agent); err != nil {
 			return nil, err
@@ -519,10 +639,10 @@ var ErrNameLost = errors.New("agent name now held by another session")
 // a racing claim can't be silently overwritten. session "" skips the
 // ownership check (bare CLI use).
 //
-// title is written inside the same CAS update as TS — a separate write would
-// race the revision check. "" clears it, so a title that goes stale or starts
-// echoing the agent name self-heals within one interval.
-func (c *Client) Heartbeat(ctx context.Context, agent, session, title string) error {
+// title and state are written inside the same CAS update as TS — a separate
+// write would race the revision check. "" clears them, so a title that goes
+// stale or starts echoing the agent name self-heals within one interval.
+func (c *Client) Heartbeat(ctx context.Context, agent, session, title, state string) error {
 	kv, err := c.kvBucket(ctx)
 	if err != nil {
 		return err
@@ -539,6 +659,7 @@ func (c *Client) Heartbeat(ctx context.Context, agent, session, title string) er
 		return fmt.Errorf("%s held by session %s on %s: %w", agent, p.Session, p.Machine, ErrNameLost)
 	}
 	p.Title = title
+	p.State = state
 	p.TS = nowMillis()
 	val, err := json.Marshal(p)
 	if err != nil {
@@ -546,6 +667,9 @@ func (c *Client) Heartbeat(ctx context.Context, agent, session, title string) er
 	}
 	if _, err := kv.Update(ctx, agent, val, entry.Revision()); err != nil {
 		return fmt.Errorf("kv update %s (lost race): %w", agent, err)
+	}
+	if session != "" && time.Since(time.Unix(0, c.leased.Load())) > leaseRefresh {
+		c.lease(ctx, p) // a failed renewal is retried on the next beat
 	}
 	return nil
 }
@@ -558,6 +682,11 @@ func (c *Client) Deregister(ctx context.Context, agent string) error {
 	}
 	if err := kv.Delete(ctx, agent); err != nil {
 		return fmt.Errorf("kv delete %s: %w", agent, err)
+	}
+	if leases, err := c.leaseBucket(ctx); err == nil {
+		if err := leases.Delete(ctx, agent); err != nil {
+			return fmt.Errorf("lease delete %s: %w", agent, err)
+		}
 	}
 	return c.publish(ctx, "peers.lifecycle.deregister", EventDeregister, agent, map[string]string{"agent": agent})
 }

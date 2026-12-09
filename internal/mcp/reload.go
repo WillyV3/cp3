@@ -74,7 +74,7 @@ func (r *reloader) ready(now time.Time) bool {
 // refuse gives up on the binary now in place, until it changes again.
 func (r *reloader) refuse(why any) {
 	r.refused, r.seen = r.seen, nil
-	fmt.Fprintf(os.Stderr, "[cp3-mcp] not reloading into %s: %v\n", r.exe, why)
+	logf("not reloading into %s: %v", r.exe, why)
 }
 
 // maybeReload is the transport's idle hook, so it runs on the goroutine that
@@ -106,7 +106,7 @@ func (s *server) maybeReload() {
 	s.c.NATS().FlushTimeout(2 * time.Second)
 	s.writeState()
 	s.t.mu.Lock() // no half-written response
-	fmt.Fprintf(os.Stderr, "[cp3-mcp] reloading into %s (%s)\n", r.exe, strings.TrimSpace(string(out)))
+	logf("reloading into %s (%s)", r.exe, strings.TrimSpace(string(out)))
 	env := append(os.Environ(), reloadedEnv+"=1")
 	err = syscall.Exec(r.exe, append([]string{r.exe}, os.Args[1:]...), env)
 	// Only reached when the exec did not happen: carry on as before. The name

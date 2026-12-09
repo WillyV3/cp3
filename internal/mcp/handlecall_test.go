@@ -54,7 +54,7 @@ func testServer(t *testing.T, agent string) (*server, *bytes.Buffer) {
 		session: "sess-test",
 	}
 	if agent != "" {
-		if err := c.Register(context.Background(), s.peer()); err != nil {
+		if err := c.Register(context.Background(), s.peer("start")); err != nil {
 			t.Fatal(err)
 		}
 	}
