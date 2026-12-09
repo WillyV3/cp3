@@ -23,7 +23,12 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 curl -fsSL "$url" | tar -xz -C "$tmp"
 mkdir -p "$BIN_DIR"
-install -m 0755 "$tmp/cp3" "$BIN_DIR/cp3"
+# By rename, never by writing over the file: a running `cp3 mcp` replaces itself
+# when the binary at its path changes, and must not see half of one. The old
+# binary stays beside it, so undoing an upgrade is: mv cp3.prev cp3
+install -m 0755 "$tmp/cp3" "$BIN_DIR/cp3.new"
+if [ -f "$BIN_DIR/cp3" ]; then cp -p "$BIN_DIR/cp3" "$BIN_DIR/cp3.prev"; fi
+mv "$BIN_DIR/cp3.new" "$BIN_DIR/cp3"
 
 echo "cp3 $version installed to $BIN_DIR/cp3"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "note: add $BIN_DIR to your PATH" ;; esac

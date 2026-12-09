@@ -158,7 +158,9 @@ watches the binary it was started from, and when a different one has been in
 place for ten seconds and answers `version`, it replaces itself with it:
 same process, same name, same inbox, and Claude's connection never closes.
 `cp3 peers --json` shows the version each session runs. Install by rename
-(`mv new cp3`), not by writing over the file. `CP3_NO_RELOAD=1` turns it off.
+(`mv new cp3`), not by writing over the file; `install.sh` does, and keeps the
+old binary as `cp3.prev`, so `mv cp3.prev cp3` undoes an upgrade for every
+running session. `CP3_NO_RELOAD=1` turns it off.
 Sessions on a release from before this one need `/mcp` once to get it; pi,
 opencode and codex sessions do not reload.
 
