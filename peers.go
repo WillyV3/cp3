@@ -436,8 +436,10 @@ func (c *Client) lease(ctx context.Context, p Peer) (holder *Peer, fresh bool, e
 	default:
 		var h Peer
 		// A session with no id (bare `cp3 register`) is nobody in particular,
-		// so it never matches a lease, its own included.
-		mine := json.Unmarshal(entry.Value(), &h) != nil || (h.Session == p.Session && p.Session != "")
+		// so an empty id matches no lease; such a process knows its own lease
+		// by machine and pid.
+		mine := json.Unmarshal(entry.Value(), &h) != nil || (h.Session == p.Session && p.Session != "") ||
+			(h.Session == "" && p.Session == "" && h.Host == p.Host && h.Host != "" && h.PID == p.PID)
 		if !mine && !h.deadFor(p) {
 			return &h, false, ErrNameTaken
 		}
@@ -725,7 +727,7 @@ func (c *Client) Heartbeat(ctx context.Context, agent, session, title, state str
 	if _, err := kv.Update(ctx, agent, val, entry.Revision()); err != nil {
 		return fmt.Errorf("kv update %s (lost race): %w", agent, err)
 	}
-	if session != "" && time.Since(time.Unix(0, c.leased.Load())) > leaseRefresh {
+	if time.Since(time.Unix(0, c.leased.Load())) > leaseRefresh {
 		c.lease(ctx, p) // a failed renewal is retried on the next beat
 	}
 	return nil

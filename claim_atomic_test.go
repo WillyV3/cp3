@@ -235,6 +235,11 @@ func TestASessionWithNoIDMatchesNoLease(t *testing.T) {
 	if _, err := c.Claim(ctx, Peer{Agent: "rover", Host: "h-2"}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("a second sessionless claim from another machine: want ErrNameTaken, got %v", err)
 	}
+	// The first process is still running and takes its own name back, as
+	// `cp3 register` does after its laptop sleeps.
+	if _, err := c.Claim(ctx, Peer{Agent: "rover", Host: "h-1"}); err != nil {
+		t.Fatalf("a sessionless process re-claiming its own name: %v", err)
+	}
 }
 
 // A name that just came free (its holder died, or the broker was away past
