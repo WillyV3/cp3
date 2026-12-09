@@ -235,10 +235,25 @@ func TestASessionWithNoIDMatchesNoLease(t *testing.T) {
 	if _, err := c.Claim(ctx, Peer{Agent: "rover", Host: "h-2"}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("a second sessionless claim from another machine: want ErrNameTaken, got %v", err)
 	}
-	// The first process is still running and takes its own name back, as
-	// `cp3 register` does after its laptop sleeps.
-	if _, err := c.Claim(ctx, Peer{Agent: "rover", Host: "h-1"}); err != nil {
-		t.Fatalf("a sessionless process re-claiming its own name: %v", err)
+}
+
+// A lease can be deleted under a live holder: a predecessor's late goodbye,
+// `cp3 release` on the wrong name. The holder must not go on for an hour
+// believing it has one; a laptop that slept in that hour would lose its name.
+func TestAHeartbeatRestoresALostLease(t *testing.T) {
+	c := newClient(t, runServer(t))
+	ctx := context.Background()
+	if _, err := c.Claim(ctx, Peer{Agent: "astrobot", Machine: "Mac", Session: "s-1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.leases.Delete(ctx, "astrobot"); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Heartbeat(ctx, "astrobot", "s-1", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.leases.Get(ctx, "astrobot"); err != nil {
+		t.Fatalf("after a heartbeat the lease is still gone: %v", err)
 	}
 }
 

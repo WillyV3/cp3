@@ -17,7 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -135,7 +134,6 @@ type Client struct {
 	js     jetstream.JetStream
 	kv     jetstream.KeyValue
 	leases jetstream.KeyValue
-	leased atomic.Int64 // when this client last wrote its name lease (unix nanos)
 }
 
 // ConnectFromEnv dials using NATS_URL (default nats://127.0.0.1:4222), NATS_CREDS
@@ -435,12 +433,10 @@ func (c *Client) lease(ctx context.Context, p Peer) (holder *Peer, fresh bool, e
 		return nil, false, fmt.Errorf("lease get %s: %w", p.Agent, err)
 	default:
 		var h Peer
-		// A session with no id (bare `cp3 register`) is nobody in particular,
-		// so an empty id matches no lease; such a process knows its own lease
-		// by machine and pid.
-		mine := json.Unmarshal(entry.Value(), &h) != nil || (h.Session == p.Session && p.Session != "") ||
-			(h.Session == "" && p.Session == "" && h.Host == p.Host && h.Host != "" && h.PID == p.PID)
-		if !mine && !h.deadFor(p) {
+		readable := json.Unmarshal(entry.Value(), &h) == nil
+		// An empty session id is nobody in particular and matches no lease.
+		mine := readable && h.Session == p.Session && p.Session != ""
+		if readable && !mine && !h.deadFor(p) {
 			return &h, false, ErrNameTaken
 		}
 		fresh = !mine
@@ -449,7 +445,6 @@ func (c *Client) lease(ctx context.Context, p Peer) (holder *Peer, fresh bool, e
 	if err != nil {
 		return nil, false, fmt.Errorf("lease %s: %w", p.Agent, err)
 	}
-	c.leased.Store(time.Now().UnixNano())
 	return nil, fresh, nil
 }
 
@@ -462,7 +457,7 @@ func (c *Client) unlease(p Peer) {
 		return
 	}
 	var h Peer
-	if e, err := kv.Get(ctx, p.Agent); err == nil && json.Unmarshal(e.Value(), &h) == nil && h.Session == p.Session && h.PID == p.PID {
+	if e, err := kv.Get(ctx, p.Agent); err == nil && json.Unmarshal(e.Value(), &h) == nil && h.Session == p.Session && p.Session != "" {
 		kv.Delete(ctx, p.Agent, jetstream.LastRevision(e.Revision()))
 	}
 }
@@ -496,10 +491,11 @@ func (p Peer) deadFor(claimant Peer) bool {
 }
 
 // hostID names this machine for one question: is a name's holder a process
-// here. It is a random id kept in the data directory, not the hostname, plus
-// the pid namespace, so a container that shares the home directory is a
-// different place: its pids are not this machine's.
-// ponytail: machines that share a home directory over a network share the id.
+// here. Not the hostname, which changes. Three parts: a random id kept in the
+// data directory; the OS's machine id, so Linux machines sharing a home
+// directory over a network differ; and the pid namespace, so a container
+// sharing it differs too. Its pids are not this machine's.
+// ponytail: Macs that share a home directory over a network share the id.
 var hostID = sync.OnceValue(func() string {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -519,8 +515,9 @@ var hostID = sync.OnceValue(func() string {
 	if id == "" {
 		return ""
 	}
-	ns, _ := os.Readlink("/proc/self/ns/pid") // Linux; elsewhere there are no pid namespaces
-	return id + ns
+	machine, _ := os.ReadFile("/etc/machine-id")
+	ns, _ := os.Readlink("/proc/self/ns/pid") // both Linux only; empty elsewhere
+	return id + "/" + strings.TrimSpace(string(machine)) + "/" + ns
 })
 
 // bootID changes when the machine restarts. "" where it cannot be read, and
@@ -586,9 +583,7 @@ func (c *Client) Claim(ctx context.Context, p Peer) (_ *Peer, err error) {
 			return nil, fmt.Errorf("kv get %s: %w", p.Agent, err)
 		default:
 			var holder Peer
-			// A holder that is still heartbeating is displaced only on the
-			// strongest evidence: dead, and on a machine of the same name.
-			if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session && !(holder.Machine == p.Machine && holder.deadFor(p)) {
+			if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session && !holder.deadFor(p) {
 				return &holder, ErrNameTaken
 			}
 			write = func(kv jetstream.KeyValue, val []byte) error {
@@ -727,8 +722,14 @@ func (c *Client) Heartbeat(ctx context.Context, agent, session, title, state str
 	if _, err := kv.Update(ctx, agent, val, entry.Revision()); err != nil {
 		return fmt.Errorf("kv update %s (lost race): %w", agent, err)
 	}
-	if time.Since(time.Unix(0, c.leased.Load())) > leaseRefresh {
-		c.lease(ctx, p) // a failed renewal is retried on the next beat
+	// The lease is looked at on every beat and written once an hour, so one
+	// deleted under a live holder (a predecessor's late goodbye, `cp3
+	// release`) is back within a heartbeat. A failed write is retried on the
+	// next. A caller with no session id keeps no lease.
+	if leases, err := c.leaseBucket(ctx); session != "" && err == nil {
+		if e, err := leases.Get(ctx, agent); err != nil || time.Since(e.Created()) > leaseRefresh {
+			c.lease(ctx, p)
+		}
 	}
 	return nil
 }
@@ -739,14 +740,14 @@ func (c *Client) Deregister(ctx context.Context, agent string) error {
 	if err != nil {
 		return err
 	}
-	// The lease goes first. A successor that claims between the two deletes
-	// then loses its presence, notices on its next heartbeat and claims again;
-	// the other order could leave it present with no lease and no way to know.
-	if leases, err := c.leaseBucket(ctx); err == nil {
-		leases.Delete(ctx, agent)
+	// Both deletes are tried whatever the first does. A live session whose
+	// records this removes puts them back on its next heartbeat.
+	leases, lerr := c.leaseBucket(ctx)
+	if lerr == nil {
+		lerr = leases.Delete(ctx, agent)
 	}
-	if err := kv.Delete(ctx, agent); err != nil {
-		return fmt.Errorf("kv delete %s: %w", agent, err)
+	if err := errors.Join(lerr, kv.Delete(ctx, agent)); err != nil {
+		return fmt.Errorf("deregister %s: %w", agent, err)
 	}
 	return c.publish(ctx, "peers.lifecycle.deregister", EventDeregister, agent, map[string]string{"agent": agent})
 }
@@ -866,7 +867,7 @@ func (c *Client) QueuedNote(ctx context.Context, to string) string {
 		} else if leases, err := c.leaseBucket(ctx); err == nil {
 			if e, err := leases.Get(ctx, to); err == nil && json.Unmarshal(e.Value(), &h) == nil {
 				// The lease is renewed hourly, so its age is an upper bound on the silence.
-				note = fmt.Sprintf("the name is held by a session on %s that is not answering (asleep or offline; heard from within the last %s)", h.Machine, ago(e.Created().Add(-time.Minute)))
+				note = fmt.Sprintf("the name is held by a session on %s that is not answering (asleep or offline; heard from within the last %s)", h.Machine, ago(e.Created()))
 			}
 		}
 	}
@@ -1081,7 +1082,9 @@ func (s MessageStatus) Human() string {
 	}
 }
 
-// deliveryStatus inspects the recipient's durable inbox. An error reading the
+// deliveryStatus inspects the recipient's durable inbox. Live means a pull is
+// outstanding AND the name is present: a suspended laptop leaves its pull on
+// the server, so a subscriber that never claimed its name reads as queued. An error reading the
 // consumer is reported as Queued, not NoInbox — never claim a message is lost
 // on the strength of a failed lookup.
 func (c *Client) deliveryStatus(ctx context.Context, to string) DeliveryStatus {

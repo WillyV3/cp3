@@ -310,6 +310,10 @@ var replayDelay = 2 * time.Second
 // Run serves MCP over stdio until stdin closes. Thin shell: dial, read the
 // world, hand policy to newServer, own the goroutines and exit codes.
 func Run() {
+	// Claude can close stdout or stderr before this process is finished. A
+	// write to a closed pipe on either would end it by SIGPIPE with its name
+	// still held; asking for the signal turns that into a failed write.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGPIPE)
 	var c *peers.Client
 	err := patientIfReloaded(func() (err error) { c, err = boot.Connect(); return })
 	if err != nil {
@@ -406,13 +410,13 @@ func Run() {
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
-		record(fmt.Sprintf("[cp3-mcp] exiting on %v", <-sigCh))
+		logf("exiting on %v", <-sigCh)
 		s.release()
 		os.Exit(0)
 	}()
 	logf("serving as %q: session %s, cp3 %s", s.name(), s.session, peers.Version)
 	s.serve(ctx)
-	record("[cp3-mcp] exiting: Claude closed the connection")
+	logf("exiting: Claude closed the connection")
 	s.release()
 }
 
@@ -426,7 +430,7 @@ func (s *server) release() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if err := s.c.Deregister(ctx, s.name()); err != nil {
-		record(fmt.Sprintf("[cp3-mcp] deregister: %v", err))
+		logf("deregister: %v", err)
 	}
 }
 

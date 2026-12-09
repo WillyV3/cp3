@@ -589,6 +589,9 @@ func cmdRegister(args []string) {
 		fmt.Fprintln(os.Stderr, "setup:", err)
 		os.Exit(1)
 	}
+	if *session == "" {
+		*session = fmt.Sprintf("reg-%d", os.Getpid()) // a name is kept by a session; this process is one
+	}
 	p := peers.Peer{Agent: *agent, Machine: *machine, Cwd: *cwd, Session: *session}
 	claimOrExit(ctx, c, p, "register")
 	fmt.Printf("registered %s — heartbeating every 15s (ctrl-c to leave)\n", *agent)
