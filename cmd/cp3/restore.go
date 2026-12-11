@@ -187,26 +187,28 @@ func tmuxPosition(pid int, field string) (session string, window, pane int, err 
 	if i < 0 {
 		return "", 0, 0, fmt.Errorf("no pane id in %q", field)
 	}
-	out, err := tmux("display-message", "-p", "-t", field[i+1:], "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}")
+	out, err := tmux("display-message", "-p", "-t", field[i+1:], "#{window_index}:#{pane_index}:#{pane_pid}:#{session_name}")
 	if err != nil {
 		return "", 0, 0, err
 	}
-	f := strings.Split(out, "\t")
+	// ":" between the fields, not a tab: without a UTF-8 locale (ssh) tmux
+	// prints a tab as "_". The name goes last; tmux allows no ":" in it anyway.
+	f := strings.SplitN(out, ":", 4)
 	if len(f) != 4 {
 		return "", 0, 0, fmt.Errorf("unexpected tmux answer %q", out)
 	}
 	// The pane id is only unique inside one tmux server. If this server's pane
 	// of that id is not an ancestor of the session, it is somebody else's pane.
-	if panePID, _ := strconv.Atoi(f[3]); !descendsFrom(pid, panePID) {
+	if panePID, _ := strconv.Atoi(f[2]); !descendsFrom(pid, panePID) {
 		return "", 0, 0, fmt.Errorf("pane %s of this tmux server does not hold pid %d", field[i+1:], pid)
 	}
-	if window, err = strconv.Atoi(f[1]); err != nil {
+	if window, err = strconv.Atoi(f[0]); err != nil {
 		return "", 0, 0, err
 	}
-	if pane, err = strconv.Atoi(f[2]); err != nil {
+	if pane, err = strconv.Atoi(f[1]); err != nil {
 		return "", 0, 0, err
 	}
-	return f[0], window, pane, nil
+	return f[3], window, pane, nil
 }
 
 func shortID(id string) string {
@@ -421,12 +423,12 @@ func place(p savedPeer, dry bool) (placement, error) {
 	}
 	// List and compare in Go: tmux resolves a missing "=s:3.0" to some other
 	// pane instead of failing, which would kill the wrong thing.
-	out, err := tmux("list-panes", "-s", "-t", "="+p.Session, "-F", "#{window_index}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}")
+	out, err := tmux("list-panes", "-s", "-t", "="+p.Session, "-F", "#{window_index}:#{pane_index}:#{pane_id}:#{pane_current_command}")
 	if err != nil {
 		return placement{}, err
 	}
 	for _, line := range strings.Split(out, "\n") {
-		f := strings.Split(line, "\t")
+		f := strings.SplitN(line, ":", 4)
 		if len(f) != 4 || f[0] != strconv.Itoa(p.Window) || f[1] != strconv.Itoa(p.Pane) {
 			continue
 		}

@@ -256,6 +256,9 @@ func TestNeverBareResume(t *testing.T) {
 
 func TestSaveAndRestoreRoundTrip(t *testing.T) {
 	e := newEnv(t)
+	// Over ssh there is often no UTF-8 locale, and tmux then prints a tab in
+	// its output as "_". The round trip has to work there too.
+	t.Setenv("LC_ALL", "C")
 	cwdA, cwdB := t.TempDir(), t.TempDir()
 	e.transcript(t, idAlpha)
 	e.transcript(t, idBeta)
