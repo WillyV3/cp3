@@ -79,6 +79,10 @@ func main() {
 		cmdRelease(os.Args[2:])
 	case "serve":
 		cmdServe(os.Args[2:])
+	case "save":
+		cmdSave(os.Args[2:])
+	case "restore":
+		cmdRestore(os.Args[2:])
 	case "mcp":
 		mcp.Run()
 	case "opencode":
@@ -92,7 +96,7 @@ func main() {
 }
 
 func usage() {
-	fmt.Fprintln(os.Stderr, "usage: cp3 <serve|send|status|version|prompt|peers|whoami|watch|register|subscribe|consumers|statusline|doctor|scan|release|setup|run|mcp|opencode|codex> [flags]")
+	fmt.Fprintln(os.Stderr, "usage: cp3 <serve|send|status|version|prompt|peers|whoami|watch|register|subscribe|consumers|statusline|doctor|scan|release|setup|run|save|restore|mcp|opencode|codex> [flags]")
 }
 
 // cmdRelease frees a name by hand: its 12-hour hold. For a name left held by
