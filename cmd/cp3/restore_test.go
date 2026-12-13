@@ -368,6 +368,21 @@ func TestRestoreReusesIdleShellPane(t *testing.T) {
 	}
 }
 
+// A record older than the running session: the name is live under a newer
+// conversation, so the old one must not start beside it.
+func TestRestoreNameLiveUnderAnotherConversation(t *testing.T) {
+	requirePrivate(t)
+	e := newEnv(t)
+	cwd := t.TempDir()
+	e.transcript(t, idAlpha)
+	e.startLive(t, "s1", true, cwd, idBeta, "alpha")
+	writeTestRecord(t, savedPeer{Name: "alpha", ID: idAlpha, Cwd: cwd, Flags: []string{}, Session: "old"})
+	text, started := restoreText(t, false)
+	if len(started) != 0 || !strings.Contains(text, "another conversation") || strings.Contains(tmx(t, "list-sessions", "-F", "#{session_name}"), "old") {
+		t.Errorf("want a skip and no new session:\n%s", text)
+	}
+}
+
 func TestRestoreCwdGone(t *testing.T) {
 	e := newEnv(t)
 	e.transcript(t, idAlpha)

@@ -461,14 +461,22 @@ func restorePeers(w io.Writer, rec savedRecord, dry bool) ([]startedPeer, error)
 		return nil, err
 	}
 	running := map[string]bool{}
+	named := map[string]string{} // name held by a live session here -> its conversation
 	for _, s := range live {
 		running[s.ID] = true
+		if n := mcp.ReadState(s.PID).Claimed; n != "" {
+			named[n] = s.ID
+		}
 	}
 	var started []startedPeer
 	for _, p := range rec.Peers {
 		head := fmt.Sprintf("%s (%s):", labelOf(p), shortID(p.ID))
 		if running[p.ID] {
 			fmt.Fprintln(w, head, "skip, already running")
+			continue
+		}
+		if other, ok := named[p.Name]; ok && p.Name != "" {
+			fmt.Fprintf(w, "%s skip, %s is running here as another conversation (%s); the record is older than it\n", head, p.Name, shortID(other))
 			continue
 		}
 		if st, err := os.Stat(p.Cwd); err != nil || !st.IsDir() {
