@@ -212,6 +212,7 @@ type server struct {
 	// time since procStart (monotonic, so a clock step cannot stretch it). On a laptop wake both fire within seconds of each other;
 	// the second one skips, so one wake is one register on the log.
 	asserted atomic.Int64
+	claimMu  sync.Mutex // one re-claim at a time, so the second sees the first
 
 	mu     sync.Mutex
 	unread []peers.Message // received but not posted; check_messages hands them over
@@ -411,11 +412,10 @@ func Run() {
 	// Laptop wake / server bounce: re-assert presence the moment the
 	// connection returns.
 	c.OnReconnect(func() {
-		if n := s.name(); n != "" && !s.justAsserted() {
+		if n := s.name(); n != "" {
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			defer rcancel()
-			if _, err := s.c.Claim(rctx, s.peer("reconnect")); err == nil {
-				s.markAsserted()
+			if skipped, err := s.reassert(rctx, "reconnect"); err == nil && !skipped {
 				s.writeState()
 				logf("reconnected, presence re-asserted for %q", n)
 			}
@@ -546,11 +546,12 @@ func (s *server) tick(ctx context.Context) {
 		s.nameLost(err)
 		return // tryReclaim keeps working the repair on the next tick
 	}
-	if s.justAsserted() {
+	// Expired (machine slept past the TTL) or transient: reclaim.
+	skipped, cerr := s.reassert(ctx, "lapse")
+	if skipped {
 		return // the reconnect path re-asserted it a moment ago; heartbeat again next tick
 	}
-	// Expired (machine slept past the TTL) or transient: reclaim.
-	if _, cerr := s.c.Claim(ctx, s.peer("lapse")); cerr != nil {
+	if cerr != nil {
 		if errors.Is(cerr, peers.ErrNameTaken) {
 			s.nameLost(cerr)
 			return
@@ -558,11 +559,25 @@ func (s *server) tick(ctx context.Context) {
 		logf("heartbeat %s: %v (reclaim: %v)", s.name(), err, cerr)
 		return
 	}
-	s.markAsserted()
 	logf("presence for %q had lapsed (%v); claimed it again", cur, err)
 }
 
 var procStart = time.Now()
+
+// reassert claims the name again after a lapse or a reconnect, unless the
+// other path did so in the last ten seconds.
+func (s *server) reassert(ctx context.Context, why string) (skipped bool, err error) {
+	s.claimMu.Lock()
+	defer s.claimMu.Unlock()
+	if s.justAsserted() {
+		return true, nil
+	}
+	if _, err := s.c.Claim(ctx, s.peer(why)); err != nil {
+		return false, err
+	}
+	s.markAsserted()
+	return false, nil
+}
 
 func (s *server) markAsserted() { s.asserted.Store(int64(time.Since(procStart))) }
 
