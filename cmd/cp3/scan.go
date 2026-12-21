@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -134,6 +135,7 @@ func writeScan(w io.Writer, events []peers.Envelope, roster []peers.Peer, inboxe
 	fmt.Fprintf(w, "  why      %s\n", tally(reasons))
 	fmt.Fprintf(w, "ended      %d said goodbye; every other name that went away lapsed\n", ended)
 	fmt.Fprintf(w, "roster     %d up; cp3 %s; state %s\n", len(roster), names(versions), names(states))
+	fmt.Fprintf(w, "behind     %s\n", behind(roster))
 	fmt.Fprintf(w, "inboxes    %d, stale with mail: %s\n", boxes, cmp.Or(strings.Join(stale, ", "), "none"))
 }
 
@@ -165,4 +167,51 @@ func names(m map[string]int) string {
 		parts = append(parts, fmt.Sprintf("%s %d", k, m[k]))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// behind names every live session on an older cp3 than the newest one live:
+// those are the sessions a /mcp (or a restart) would bring up to date.
+func behind(roster []peers.Peer) string {
+	newest := ""
+	for _, p := range roster {
+		if versionLess(newest, p.Version) {
+			newest = p.Version
+		}
+	}
+	var old []string
+	for _, p := range roster {
+		if versionLess(p.Version, newest) {
+			old = append(old, fmt.Sprintf("%s (%s %s)", p.Agent, p.Machine, cmp.Or(p.Version, "pre-0.6")))
+		}
+	}
+	if len(old) == 0 {
+		return "none"
+	}
+	slices.Sort(old)
+	return fmt.Sprintf("%d on cp3 older than %s: %s", len(old), newest, strings.Join(old, ", "))
+}
+
+// versionLess compares dotted release numbers; "" (a build too old to say) is
+// older than any, and a non-number part counts as 0.
+func versionLess(a, b string) bool {
+	if a == b || b == "" {
+		return false
+	}
+	if a == "" {
+		return true
+	}
+	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
+	for i := range max(len(pa), len(pb)) {
+		var x, y int
+		if i < len(pa) {
+			x, _ = strconv.Atoi(pa[i])
+		}
+		if i < len(pb) {
+			y, _ = strconv.Atoi(pb[i])
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return false
 }

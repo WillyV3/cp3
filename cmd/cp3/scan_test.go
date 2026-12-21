@@ -50,10 +50,24 @@ func TestWriteScan(t *testing.T) {
 		"why      3: lapse 2, unstated 1",
 		"ended      1 said goodbye",
 		"roster     2 up; cp3 0.8.0 2; state unreported 1, working 1",
+		"behind     none",
 		"inboxes    2, stale with mail: oauth (2 unread)",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("scan lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestBehind(t *testing.T) {
+	roster := []peers.Peer{
+		{Agent: "keeper", Machine: "omarchy", Version: "0.8.1"},
+		{Agent: "kbgen", Machine: "macbook1", Version: "0.6.0"},
+		{Agent: "old", Machine: "xps"},
+		{Agent: "cad-guy", Machine: "macbook1", Version: "0.10.0"},
+	}
+	want := "3 on cp3 older than 0.10.0: kbgen (macbook1 0.6.0), keeper (omarchy 0.8.1), old (xps pre-0.6)"
+	if got := behind(roster); got != want {
+		t.Fatalf("behind:\n got %s\nwant %s", got, want)
 	}
 }
