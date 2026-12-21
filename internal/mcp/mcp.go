@@ -22,6 +22,7 @@ import (
 	"os/signal"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -206,6 +207,11 @@ type server struct {
 	// The reload takes it exclusively, or waits for the next quiet second.
 	busy   sync.RWMutex
 	reload *reloader // nil: this server never reloads itself
+
+	// asserted is when the reconnect or lapse path last claimed the name
+	// (unix nanos). On a laptop wake both fire within seconds of each other;
+	// the second one skips, so one wake is one register on the log.
+	asserted atomic.Int64
 
 	mu     sync.Mutex
 	unread []peers.Message // received but not posted; check_messages hands them over
@@ -405,10 +411,11 @@ func Run() {
 	// Laptop wake / server bounce: re-assert presence the moment the
 	// connection returns.
 	c.OnReconnect(func() {
-		if n := s.name(); n != "" {
+		if n := s.name(); n != "" && !s.justAsserted() {
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			defer rcancel()
 			if _, err := s.c.Claim(rctx, s.peer("reconnect")); err == nil {
+				s.asserted.Store(time.Now().UnixNano())
 				s.writeState()
 				logf("reconnected, presence re-asserted for %q", n)
 			}
@@ -539,6 +546,9 @@ func (s *server) tick(ctx context.Context) {
 		s.nameLost(err)
 		return // tryReclaim keeps working the repair on the next tick
 	}
+	if s.justAsserted() {
+		return // the reconnect path re-asserted it a moment ago; heartbeat again next tick
+	}
 	// Expired (machine slept past the TTL) or transient: reclaim.
 	if _, cerr := s.c.Claim(ctx, s.peer("lapse")); cerr != nil {
 		if errors.Is(cerr, peers.ErrNameTaken) {
@@ -548,7 +558,12 @@ func (s *server) tick(ctx context.Context) {
 		logf("heartbeat %s: %v (reclaim: %v)", s.name(), err, cerr)
 		return
 	}
+	s.asserted.Store(time.Now().UnixNano())
 	logf("presence for %q had lapsed (%v); claimed it again", cur, err)
+}
+
+func (s *server) justAsserted() bool {
+	return time.Since(time.Unix(0, s.asserted.Load())) < 10*time.Second
 }
 
 // nameLost stops inbox consumption (two sessions draining one durable inbox
