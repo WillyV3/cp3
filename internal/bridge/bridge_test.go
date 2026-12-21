@@ -116,7 +116,14 @@ func TestBridgePassesActualClaimedNameToInject(t *testing.T) {
 	got := make(chan string, 1)
 	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	go Run(runCtx, c, peers.Peer{Agent: "twin", Machine: "here", Session: "sess-c"}, func(actual string, m peers.Message) error {
+	// Run gets a client of its own: its Setup writes the client's handles
+	// while this goroutine reads them through c.
+	rc, err := peers.Connect(srv.ClientURL(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rc.Close)
+	go Run(runCtx, rc, peers.Peer{Agent: "twin", Machine: "here", Session: "sess-c"}, func(actual string, m peers.Message) error {
 		got <- actual
 		return nil
 	})
@@ -197,9 +204,17 @@ func TestBridgeRecordsShownOnlyWhenInjectSucceeds(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
+	if err := c.Setup(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	rc, err := peers.Connect(srv.ClientURL(), "", "") // Run's own: its Setup writes the client c is read through
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rc.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go Run(ctx, c, peers.Peer{Agent: "taker", Machine: "m", Session: "s"}, func(_ string, m peers.Message) error {
+	go Run(ctx, rc, peers.Peer{Agent: "taker", Machine: "m", Session: "s"}, func(_ string, m peers.Message) error {
 		if m.Content == "refuse" {
 			return errors.New("runtime down")
 		}

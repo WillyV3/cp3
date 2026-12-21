@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -187,10 +188,9 @@ func TestCreateSessionRetriesPastAnOrphanedRequest(t *testing.T) {
 	createAttempt = 300 * time.Millisecond
 	t.Cleanup(func() { createAttempt = old })
 
-	var calls int
+	var calls atomic.Int32 // the orphaned handler is still running when the second arrives
 	withServer(t, func(w http.ResponseWriter, r *http.Request) {
-		calls++
-		if calls == 1 {
+		if calls.Add(1) == 1 {
 			// Orphaned: say nothing until well after the client has given up.
 			// (Not <-r.Context().Done(): the server only notices a vanished
 			// client via a background read that never starts here, so that
@@ -204,8 +204,8 @@ func TestCreateSessionRetriesPastAnOrphanedRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "ses_second" || calls != 2 {
-		t.Errorf("got %q after %d calls; want ses_second on the 2nd attempt", got, calls)
+	if got != "ses_second" || calls.Load() != 2 {
+		t.Errorf("got %q after %d calls; want ses_second on the 2nd attempt", got, calls.Load())
 	}
 }
 
@@ -253,13 +253,18 @@ exit 1
 	opencodeBin = fake
 	t.Cleanup(func() { opencodeBin = old })
 
-	cmd, err := spawnOpencodeServe()
-	if err != nil {
+	if _, err := spawnOpencodeServe(); err != nil {
 		t.Fatalf("spawnOpencodeServe: %v", err)
 	}
-	cmd.Wait() // the fake exits immediately; real spawnOpencodeServe never waits itself
-
-	b, err := os.ReadFile(serveLogPath())
+	// spawnOpencodeServe's own goroutine reaps the child; a second Wait here
+	// would race it. The fake exits at once, so poll the log instead.
+	var b []byte
+	var err error
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if b, err = os.ReadFile(serveLogPath()); err == nil && len(b) > 0 {
+			break
+		}
+	}
 	if err != nil {
 		t.Fatalf("serve log: %v", err)
 	}
