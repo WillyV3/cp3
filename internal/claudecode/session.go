@@ -1,7 +1,6 @@
 package claudecode
 
 import (
-	"os"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -49,7 +48,7 @@ var Tree = struct {
 // Claude pid, so a hit there is this session's name.
 func Describe(pid int, cwd string) Session {
 	s := Session{Cwd: cwd}
-	s.Machine, _ = os.Hostname()
+	s.Machine = peers.Machine()
 	for range 4 {
 		if pid <= 1 {
 			break

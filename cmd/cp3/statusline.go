@@ -165,7 +165,7 @@ func cmdStatusLine(args []string) {
 	cwd, _ := os.Getwd()
 	machine := os.Getenv("CLAUDE_PEERS_MACHINE")
 	if machine == "" {
-		machine, _ = os.Hostname()
+		machine = peers.Machine()
 	}
 	// Identity is SESSION-bound, not directory-bound: the session's MCP server
 	// records {claimed, wanted} keyed by the claude pid, and that beats

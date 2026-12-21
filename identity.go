@@ -2,7 +2,9 @@ package peers
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -81,4 +83,19 @@ func SanitizeName(s string) string {
 		out = strings.Trim(out[:32], "-")
 	}
 	return out
+}
+
+// Machine is this box's fleet name. On macOS os.Hostname follows the network:
+// one Mac reported "Mac" and "macbook1.local" in the same week and showed up
+// as two machines. LocalHostName is the name its owner set, and needs no sudo.
+func Machine() string {
+	if runtime.GOOS == "darwin" {
+		if b, err := exec.Command("scutil", "--get", "LocalHostName").Output(); err == nil {
+			if n := strings.TrimSpace(string(b)); n != "" {
+				return n
+			}
+		}
+	}
+	h, _ := os.Hostname()
+	return h
 }

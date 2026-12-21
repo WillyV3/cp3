@@ -20,7 +20,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Type } from "typebox"
 import { execFile, spawn, type ChildProcess } from "node:child_process"
 import { createInterface } from "node:readline"
-import { hostname } from "node:os"
 
 const CP3 = process.env.CP3_BIN ?? "cp3"
 const FROM_ENV = process.env.CLAUDE_PEERS_AGENT ?? process.env.PEER_NAME ?? ""
@@ -55,7 +54,7 @@ export default function (pi: ExtensionAPI) {
     // to inside the same process keeps the name it has stored; the environment
     // only fills a gap there, or one /resume would rename it for good.
     if (FROM_ENV && FROM_ENV !== stored && (!stored || event.reason === "startup")) pi.appendEntry(NAME_ENTRY, { agent: FROM_ENV })
-    const args = ["subscribe", "--runtime", "pi", "--machine", hostname(), "--cwd", ctx.cwd]
+    const args = ["subscribe", "--runtime", "pi", "--cwd", ctx.cwd]
     if (wanted) args.push("--agent", wanted)
     sub = spawn(CP3, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] })
     sub.on("error", (err) => status(`○ cp3 unavailable · ${err.message}`))

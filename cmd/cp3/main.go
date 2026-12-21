@@ -248,7 +248,7 @@ func cmdSubscribe(args []string) {
 		os.Exit(2)
 	}
 	if *machine == "" {
-		*machine, _ = os.Hostname()
+		*machine = peers.Machine()
 	}
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
@@ -543,7 +543,7 @@ func cmdWatch(args []string) {
 	if *as != "" {
 		// A long-lived consumer that registers presence is a consumer whose
 		// death is visible within one TTL — the anti-graveyard rule.
-		host, _ := os.Hostname()
+		host := peers.Machine()
 		cwd, _ := os.Getwd()
 		p := peers.Peer{Agent: *as, Machine: host, Cwd: cwd, Session: fmt.Sprintf("watch-%d", os.Getpid())}
 		claimOrExit(ctx, c, p, "watch")

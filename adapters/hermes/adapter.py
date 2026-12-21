@@ -23,7 +23,6 @@ import json
 import logging
 import os
 import shutil
-import socket
 import time
 from typing import Any, Dict, List, Optional
 
@@ -67,7 +66,6 @@ class ClaudePeersAdapter(BasePlatformAdapter):
         cmd = [
             _cp3_bin(), "subscribe",
             "--agent", self.agent,
-            "--machine", socket.gethostname(),
             "--cwd", os.getcwd(),
         ]
         try:

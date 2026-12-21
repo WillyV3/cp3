@@ -886,10 +886,7 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 
 // ---- helpers ----
 
-func hostname() string {
-	h, _ := os.Hostname()
-	return h
-}
+func hostname() string { return peers.Machine() }
 
 func newSession() string {
 	// ponytail: pid is unique enough for a session handle; no uuid dep.
