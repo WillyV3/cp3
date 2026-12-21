@@ -7,6 +7,8 @@ package boot
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	peers "github.com/WillyV3/cp3"
+	"github.com/nats-io/nats.go"
 )
 
 // Connect dials like peers.ConnectFromEnv, plus the lazy auto-serve: localhost
@@ -40,6 +43,13 @@ func Connect() (*peers.Client, error) {
 		}
 	}
 	return nil, err
+}
+
+// Unreachable reports whether a Connect error means the network or server is
+// not there yet, as opposed to a misconfiguration such as a bad token.
+func Unreachable(err error) bool {
+	var ne net.Error
+	return errors.Is(err, nats.ErrNoServers) || errors.As(err, &ne)
 }
 
 // DataDir is where the embedded server keeps JetStream state (and serve.log).

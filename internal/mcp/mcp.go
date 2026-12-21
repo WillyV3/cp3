@@ -318,7 +318,7 @@ func Run() {
 	err := patientIfReloaded(func() (err error) { c, err = boot.Connect(); return })
 	if err != nil {
 		logf("connect: %v", err)
-		if t := newTransport(); unreachable(err) && t.deadline != nil {
+		if t := newTransport(); boot.Unreachable(err) && t.deadline != nil {
 			logf("answering Claude and retrying every %v", offlineRetry)
 			serveOffline(t, err, func() error {
 				c, err := boot.Connect()

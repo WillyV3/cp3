@@ -1,13 +1,9 @@
 package mcp
 
 import (
-	"errors"
-	"net"
 	"os"
 	"syscall"
 	"time"
-
-	"github.com/nats-io/nats.go"
 )
 
 // A session can start before the network is up: after a power cut every
@@ -19,13 +15,6 @@ import (
 // fix itself.
 
 const offlineRetry = 5 * time.Second
-
-// unreachable reports whether err means the network or server is not there
-// yet, as opposed to a misconfiguration.
-func unreachable(err error) bool {
-	var ne net.Error
-	return errors.Is(err, nats.ErrNoServers) || errors.As(err, &ne)
-}
 
 // serveOffline answers Claude until dial succeeds, then calls ready. It
 // returns when Claude closes stdin. ready runs only between requests.

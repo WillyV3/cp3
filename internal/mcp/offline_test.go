@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/WillyV3/cp3/internal/boot"
+
 	"github.com/nats-io/nats.go"
 )
 
@@ -26,8 +28,8 @@ func TestUnreachable(t *testing.T) {
 		{fmt.Errorf("nats connect: %w", nats.ErrAuthorization), false},
 		{errors.New("read token: permission denied"), false},
 	} {
-		if got := unreachable(c.err); got != c.want {
-			t.Errorf("unreachable(%v) = %v, want %v", c.err, got, c.want)
+		if got := boot.Unreachable(c.err); got != c.want {
+			t.Errorf("boot.Unreachable(%v) = %v, want %v", c.err, got, c.want)
 		}
 	}
 }

@@ -258,13 +258,27 @@ func cmdSubscribe(args []string) {
 	}
 	out := claudecode.NewStream(os.Stdout)
 	inject := func(_ string, m peers.Message) error { return out.Message(m) }
-	c := connect()
+	// An adapter starts this with its agent, which can be before the network
+	// is up (a power cut starts every session at once). Wait for it rather
+	// than leave the agent deaf. Said once: adapters may never read stderr.
+	c, err := boot.Connect()
+	if err != nil && boot.Unreachable(err) {
+		fmt.Fprintf(os.Stderr, "subscribe: %v; retrying every 5s\n", err)
+		for err != nil && boot.Unreachable(err) {
+			time.Sleep(5 * time.Second)
+			c, err = boot.Connect()
+		}
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "connect:", err)
+		os.Exit(1)
+	}
 	defer c.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	p := peers.Peer{Agent: *agent, Machine: *machine, Cwd: *cwd, Session: *session, Runtime: *runtime}
 	hello := func(actual peers.Peer) { out.Hello(actual, os.Getpid()) }
-	err := bridge.RunWithClaim(ctx, c, p, hello, inject)
+	err = bridge.RunWithClaim(ctx, c, p, hello, inject)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "subscribe:", err)
 		os.Exit(1)
