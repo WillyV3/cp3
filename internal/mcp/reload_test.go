@@ -123,3 +123,28 @@ func TestReloaderWaitsForASettledNewBinary(t *testing.T) {
 		t.Fatal("ready with no binary on disk")
 	}
 }
+
+// A new binary must start and read the roster before a session moves onto it.
+func TestProbe(t *testing.T) {
+	dir := t.TempDir()
+	fake := func(name, script string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	good := fake("good", `case $1 in version) echo "cp3 9.9.9";; peers) echo '[]';; esac`)
+	if v, err := probe(good); err != nil || v != "cp3 9.9.9" {
+		t.Fatalf("good binary: %q, %v", v, err)
+	}
+	for name, script := range map[string]string{
+		"noversion": `exit 0`,
+		"noconnect": `case $1 in version) echo "cp3 9.9.9";; peers) echo "connect: refused" >&2; exit 1;; esac`,
+		"garbage":   `case $1 in version) echo "cp3 9.9.9";; peers) echo "not json";; esac`,
+	} {
+		if _, err := probe(fake(name, script)); err == nil {
+			t.Errorf("%s: probe passed a binary a session cannot use", name)
+		}
+	}
+}

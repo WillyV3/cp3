@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -90,11 +91,9 @@ func (s *server) maybeReload() {
 		r.seen = nil
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	out, err := exec.CommandContext(ctx, r.exe, "version").Output()
-	cancel()
-	if err != nil || !strings.HasPrefix(string(out), "cp3 ") {
-		r.refuse(fmt.Sprintf("`version` gave %q, %v", strings.TrimSpace(string(out)), err))
+	ver, err := probe(r.exe)
+	if err != nil {
+		r.refuse(err)
 		return
 	}
 	if !s.busy.TryLock() {
@@ -106,7 +105,7 @@ func (s *server) maybeReload() {
 	s.c.NATS().FlushTimeout(2 * time.Second)
 	s.writeState()
 	s.t.mu.Lock() // no half-written response
-	logf("reloading into %s (%s)", r.exe, strings.TrimSpace(string(out)))
+	logf("reloading into %s (%s)", r.exe, ver)
 	env := append(os.Environ(), reloadedEnv+"=1")
 	err = syscall.Exec(r.exe, append([]string{r.exe}, os.Args[1:]...), env)
 	// Only reached when the exec did not happen: carry on as before. The name
@@ -115,6 +114,27 @@ func (s *server) maybeReload() {
 	s.t.mu.Unlock()
 	s.busy.Unlock()
 	r.refuse(err)
+}
+
+// probe runs a new binary the way a session would need it to work before
+// every session moves onto it: it starts, and it can reach the network with
+// this session's settings and read the roster. Without the second check a
+// binary that starts but cannot connect reached every session in ten seconds.
+// ponytail: one try; a blip during it leaves this session on the old binary
+// until the next install, which still works.
+func probe(exe string) (version string, err error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, exe, "version").Output()
+	version = strings.TrimSpace(string(out))
+	if err != nil || !strings.HasPrefix(version, "cp3 ") {
+		return "", fmt.Errorf("`version` gave %q, %v", version, err)
+	}
+	out, err = exec.CommandContext(ctx, exe, "peers", "--json").Output()
+	if err != nil || !json.Valid(out) {
+		return "", fmt.Errorf("%s: `peers --json` failed: %v", version, err)
+	}
+	return version, nil
 }
 
 // patientIfReloaded runs f, and for an image that a reload started keeps
