@@ -2,6 +2,7 @@ package peers
 
 import (
 	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
@@ -10,8 +11,9 @@ import (
 func TestMachine(t *testing.T) {
 	m := Machine()
 	if runtime.GOOS == "darwin" {
-		if m == "" || strings.Contains(m, ".") {
-			t.Fatalf("Machine() = %q, want the bare LocalHostName", m)
+		b, err := exec.Command("scutil", "--get", "LocalHostName").Output()
+		if want := strings.TrimSpace(string(b)); err != nil || m != want {
+			t.Fatalf("Machine() = %q, want the LocalHostName %q (%v)", m, want, err)
 		}
 		return
 	}
@@ -36,5 +38,16 @@ func TestSameMachine(t *testing.T) {
 	}
 	if SameMachine(h, "some-other-claimant") && h != "some-other-claimant" {
 		t.Error("a claimant naming another box got this box's aliases")
+	}
+}
+
+// The Mac case of 2026-12-21: a session that died before a reboot left its
+// record under "<name>.local"; after the reboot this box says "<name>". Its
+// replacement must still prove the old holder dead.
+func TestADeadHolderUnderThisBoxsOldNameIsDead(t *testing.T) {
+	me := Peer{Host: "h-1", Boot: "boot-2", Machine: Machine()}
+	old := Peer{Host: "h-1", Boot: "boot-1", Machine: Machine() + ".local", PID: os.Getpid()}
+	if !old.deadFor(me) {
+		t.Fatal("a holder recorded under this box's .local name, from before a reboot, was not proved dead")
 	}
 }
