@@ -487,13 +487,37 @@ func (c *Client) leaseBucket(ctx context.Context) (jetstream.KeyValue, error) {
 // ponytail: a machine renamed after its session died cannot prove the death
 // either, and that name waits out the lease or `cp3 release`.
 func (p Peer) deadFor(claimant Peer) bool {
-	if claimant.Host == "" || p.Host != claimant.Host || p.Machine != claimant.Machine || p.PID <= 0 {
+	if claimant.Host == "" || p.Host != claimant.Host || !SameMachine(p.Machine, claimant.Machine) || p.PID <= 0 {
 		return false
 	}
 	if p.Boot != "" && claimant.Boot != "" && p.Boot != claimant.Boot {
 		return true
 	}
 	return errors.Is(syscall.Kill(p.PID, 0), syscall.ESRCH)
+}
+
+// SameMachine reports whether a record's machine name is the claimant's. A
+// box is known by every name it has gone by: cp3 0.8.1 and older took the
+// hostname, which on a Mac says "macbook1.local" one hour and something else
+// the next, and newer builds take its LocalHostName ("macbook1"). Without this
+// a Mac session that died before an upgrade could never be proved dead by
+// the session that replaced it.
+// ponytail: aliases are read when asked; a name the box no longer answers to
+// still waits out the lease or `cp3 release`.
+func SameMachine(recorded, claimant string) bool {
+	if recorded == claimant {
+		return true
+	}
+	if claimant != Machine() {
+		return false // a claimant naming another box (tests, CLAUDE_PEERS_MACHINE) gets no aliases
+	}
+	h, _ := os.Hostname()
+	for _, alias := range []string{h, strings.TrimSuffix(h, ".local"), claimant + ".local"} {
+		if recorded == alias {
+			return true
+		}
+	}
+	return false
 }
 
 // hostID names this machine for one question: is a name's holder a process
@@ -637,7 +661,7 @@ func (c *Client) ClaimWithFallback(ctx context.Context, p Peer) (Peer, error) {
 	base := p.Agent
 	// A runtime twin on this machine is self-describing, so it beats the
 	// machine suffix. Cross-machine twins skip this and keep the machine suffix.
-	if r := SanitizeName(p.Runtime); r != "" && holder != nil && holder.Machine == p.Machine && holder.Runtime != p.Runtime {
+	if r := SanitizeName(p.Runtime); r != "" && holder != nil && SameMachine(holder.Machine, p.Machine) && holder.Runtime != p.Runtime {
 		p.Agent = base + "-" + r
 		if _, err := c.Claim(ctx, p); err == nil {
 			return p, nil

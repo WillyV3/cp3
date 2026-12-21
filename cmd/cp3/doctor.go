@@ -61,7 +61,7 @@ func identityVerdict(who claudecode.Session, dirName, dirSrc, marker string, ros
 	// A dir nobody is working in has no peer, and that is not a fault: FAIL
 	// only when a session here is running under some other name.
 	for _, p := range roster {
-		if p.Machine == who.Machine && p.Cwd == who.Cwd {
+		if peers.SameMachine(p.Machine, who.Machine) && p.Cwd == who.Cwd {
 			return false, false, fmt.Sprintf("%q (from %s) is NOT on the roster, but %q is running in this dir — messages to %q go nowhere", dirName, from, p.Agent, dirName)
 		}
 	}

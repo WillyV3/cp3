@@ -95,7 +95,7 @@ func statusLine(configured, claimed, session, cwd, machine string, list []peers.
 			with = append(with, label)
 			continue
 		}
-		if p.Machine == machine {
+		if peers.SameMachine(p.Machine, machine) {
 			with = append(with, p.Agent)
 		}
 		// Different machine: silent. Not a conflict, not this operator's problem.

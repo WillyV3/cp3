@@ -24,12 +24,12 @@ func TestTickSkipsALapseJustReasserted(t *testing.T) {
 	if err := s.c.Deregister(ctx, "waker"); err != nil {
 		t.Fatal(err)
 	}
-	s.asserted.Store(time.Now().UnixNano())
+	s.markAsserted()
 	s.tick(ctx)
 	if up() {
 		t.Fatal("tick claimed again right after the reconnect path did")
 	}
-	s.asserted.Store(time.Now().Add(-11 * time.Second).UnixNano())
+	s.asserted.Store(int64(time.Since(procStart) - 11*time.Second))
 	s.tick(ctx)
 	if !up() {
 		t.Fatal("a lapse with no recent claim was not reclaimed")

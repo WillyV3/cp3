@@ -208,8 +208,8 @@ type server struct {
 	busy   sync.RWMutex
 	reload *reloader // nil: this server never reloads itself
 
-	// asserted is when the reconnect or lapse path last claimed the name
-	// (unix nanos). On a laptop wake both fire within seconds of each other;
+	// asserted is when the reconnect or lapse path last claimed the name, as
+	// time since procStart (monotonic, so a clock step cannot stretch it). On a laptop wake both fire within seconds of each other;
 	// the second one skips, so one wake is one register on the log.
 	asserted atomic.Int64
 
@@ -415,7 +415,7 @@ func Run() {
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			defer rcancel()
 			if _, err := s.c.Claim(rctx, s.peer("reconnect")); err == nil {
-				s.asserted.Store(time.Now().UnixNano())
+				s.markAsserted()
 				s.writeState()
 				logf("reconnected, presence re-asserted for %q", n)
 			}
@@ -558,12 +558,17 @@ func (s *server) tick(ctx context.Context) {
 		logf("heartbeat %s: %v (reclaim: %v)", s.name(), err, cerr)
 		return
 	}
-	s.asserted.Store(time.Now().UnixNano())
+	s.markAsserted()
 	logf("presence for %q had lapsed (%v); claimed it again", cur, err)
 }
 
+var procStart = time.Now()
+
+func (s *server) markAsserted() { s.asserted.Store(int64(time.Since(procStart))) }
+
 func (s *server) justAsserted() bool {
-	return time.Since(time.Unix(0, s.asserted.Load())) < 10*time.Second
+	n := s.asserted.Load()
+	return n != 0 && time.Since(procStart)-time.Duration(n) < 10*time.Second
 }
 
 // nameLost stops inbox consumption (two sessions draining one durable inbox
