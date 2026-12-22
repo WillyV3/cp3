@@ -125,12 +125,16 @@ func (s *server) maybeReload() {
 func probe(exe string) (version string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, exe, "version").Output()
+	cmd := exec.CommandContext(ctx, exe, "version")
+	cmd.WaitDelay = 2 * time.Second
+	out, err := cmd.Output()
 	version = strings.TrimSpace(string(out))
 	if err != nil || !strings.HasPrefix(version, "cp3 ") {
 		return "", fmt.Errorf("`version` gave %q, %v", version, err)
 	}
-	out, err = exec.CommandContext(ctx, exe, "peers", "--json").Output()
+	cmd = exec.CommandContext(ctx, exe, "peers", "--json")
+	cmd.WaitDelay = 2 * time.Second
+	out, err = cmd.Output()
 	if err != nil || !json.Valid(out) {
 		return "", fmt.Errorf("%s: `peers --json` failed: %v", version, err)
 	}

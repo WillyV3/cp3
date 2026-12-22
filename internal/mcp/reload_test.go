@@ -147,4 +147,10 @@ func TestProbe(t *testing.T) {
 			t.Errorf("%s: probe passed a binary a session cannot use", name)
 		}
 	}
+	leaker := fake("leaker", `case $1 in version) sleep 60 & echo "cp3 9.9.9";; peers) echo '[]';; esac`)
+	start := time.Now()
+	_, _ = probe(leaker)
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("leaker: probe took %v, want <= 5s", d)
+	}
 }
