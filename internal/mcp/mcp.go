@@ -415,7 +415,10 @@ func Run() {
 		if n := s.name(); n != "" {
 			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 			defer rcancel()
-			if skipped, err := s.reassert(rctx, "reconnect"); err == nil && !skipped {
+			skipped, err := s.reassert(rctx, "reconnect")
+			if errors.Is(err, peers.ErrNameTaken) {
+				s.nameLost(err)
+			} else if err == nil && !skipped {
 				s.writeState()
 				logf("reconnected, presence re-asserted for %q", n)
 			}
