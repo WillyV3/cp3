@@ -2,6 +2,7 @@ package peers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -676,5 +677,106 @@ func TestQueuedNote(t *testing.T) {
 	}
 	if gone := c.QueuedNote(ctx, "oauth"); !strings.Contains(gone, "no session holds that name") {
 		t.Errorf("after the holder left: %q", gone)
+	}
+}
+
+// Session A holds a name, lapses, and B takes it. A's late release must leave
+// B's lease and presence intact and emit no deregister event.
+func TestReleaseLeavesNewOwnerIntact(t *testing.T) {
+	s := runServer(t)
+	a, b := newClient(t, s), newClient(t, s)
+	ctx := context.Background()
+	if _, err := a.js.UpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: leaseKV, TTL: 200 * time.Millisecond}); err != nil {
+		t.Fatal(err)
+	}
+	peerA := Peer{Agent: "keeper", Machine: "omarchy", Session: "s-a", Host: "h-a"}
+	peerB := Peer{Agent: "keeper", Machine: "macbook1", Session: "s-b", Host: "h-b"}
+
+	if _, err := a.Claim(ctx, peerA); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate A's lapse: presence gone, then lease expires.
+	if err := a.kv.Delete(ctx, peerA.Agent); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "A's lease to expire", func() bool {
+		_, err := a.leases.Get(ctx, peerA.Agent)
+		return errors.Is(err, jetstream.ErrKeyNotFound)
+	})
+	if _, err := b.js.UpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: leaseKV, TTL: leaseTTL}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.Claim(ctx, peerB); err != nil {
+		t.Fatalf("B failed to take lapsed name: %v", err)
+	}
+
+	if err := a.Release(ctx, peerA); err != nil {
+		t.Fatalf("A release: %v", err)
+	}
+
+	pe, err := b.kv.Get(ctx, peerB.Agent)
+	if err != nil {
+		t.Fatalf("B's presence was wiped: %v", err)
+	}
+	var gotPresence Peer
+	if err := json.Unmarshal(pe.Value(), &gotPresence); err != nil || gotPresence.Session != peerB.Session {
+		t.Fatalf("presence = %+v (err=%v), want session %s", gotPresence, err, peerB.Session)
+	}
+
+	le, err := b.leases.Get(ctx, peerB.Agent)
+	if err != nil {
+		t.Fatalf("B's lease was wiped: %v", err)
+	}
+	var gotLease Peer
+	if err := json.Unmarshal(le.Value(), &gotLease); err != nil || gotLease.Session != peerB.Session {
+		t.Fatalf("lease = %+v (err=%v), want session %s", gotLease, err, peerB.Session)
+	}
+
+	if err := b.Heartbeat(ctx, peerB.Agent, peerB.Session, "", ""); err != nil {
+		t.Fatalf("B heartbeat after A's release: %v", err)
+	}
+
+	st, err := b.js.Stream(ctx, streamName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetLastMsgForSubject(ctx, "peers.lifecycle.deregister"); !errors.Is(err, jetstream.ErrMsgNotFound) {
+		t.Fatalf("expected no deregister event when nothing was owned, got err=%v", err)
+	}
+}
+
+// A session that still holds its name frees both presence and lease on
+// Release, emits the deregister event, and lets another session claim it.
+func TestReleaseFreesOwnName(t *testing.T) {
+	s := runServer(t)
+	c := newClient(t, s)
+	ctx := context.Background()
+	peerA := Peer{Agent: "keeper", Machine: "omarchy", Session: "s-a", Host: "h-a"}
+	peerC := Peer{Agent: "keeper", Machine: "inspiron", Session: "s-c", Host: "h-c"}
+
+	if _, err := c.Claim(ctx, peerA); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Release(ctx, peerA); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if _, err := c.kv.Get(ctx, peerA.Agent); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("presence still exists after Release: %v", err)
+	}
+	if _, err := c.leases.Get(ctx, peerA.Agent); !errors.Is(err, jetstream.ErrKeyNotFound) {
+		t.Fatalf("lease still exists after Release: %v", err)
+	}
+	st, err := c.js.Stream(ctx, streamName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.GetLastMsgForSubject(ctx, "peers.lifecycle.deregister"); err != nil {
+		t.Fatalf("expected deregister event after Release: %v", err)
+	}
+	if _, err := c.Claim(ctx, peerC); err != nil {
+		t.Fatalf("third session could not claim released name: %v", err)
+	}
+	if err := c.Heartbeat(ctx, peerC.Agent, peerC.Session, "", ""); err != nil {
+		t.Fatalf("third session heartbeat failed: %v", err)
 	}
 }

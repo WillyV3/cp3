@@ -434,13 +434,14 @@ func Run() {
 // file deliberately SURVIVES: /mcp reconnect SIGTERMs this process while the
 // claude session lives on, and the successor MCP resumes identity from it.
 func (s *server) release() {
-	if s.name() == "" {
+	p := s.peer("exit")
+	if p.Agent == "" {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	if err := s.c.Deregister(ctx, s.name()); err != nil {
-		logf("deregister: %v", err)
+	if err := s.c.Release(ctx, p); err != nil {
+		logf("release: %v", err)
 	}
 }
 
@@ -540,7 +541,9 @@ func (s *server) switchTo(ctx context.Context, name, old string) {
 	go s.pushLoop(pushCtx, name)
 	if old != "" && old != name {
 		dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
-		if err := s.c.Deregister(dctx, old); err != nil {
+		p := s.peer("switch")
+		p.Agent = old
+		if err := s.c.Release(dctx, p); err != nil {
 			logf("release %q: %v", old, err)
 		}
 		dcancel()

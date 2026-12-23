@@ -123,10 +123,15 @@ func TestBridgePassesActualClaimedNameToInject(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(rc.Close)
-	go Run(runCtx, rc, peers.Peer{Agent: "twin", Machine: "here", Session: "sess-c"}, func(actual string, m peers.Message) error {
-		got <- actual
-		return nil
-	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Run(runCtx, rc, peers.Peer{Agent: "twin", Machine: "here", Session: "sess-c"}, func(actual string, m peers.Message) error {
+			got <- actual
+			return nil
+		})
+	}()
+	defer func() { cancel(); <-done }()
 
 	// The claim (and its fallback) happens in that goroutine; poll rather
 	// than sleep-and-hope for it to land before sending.
@@ -214,12 +219,17 @@ func TestBridgeRecordsShownOnlyWhenInjectSucceeds(t *testing.T) {
 	t.Cleanup(rc.Close)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	go Run(ctx, rc, peers.Peer{Agent: "taker", Machine: "m", Session: "s"}, func(_ string, m peers.Message) error {
-		if m.Content == "refuse" {
-			return errors.New("runtime down")
-		}
-		return nil
-	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Run(ctx, rc, peers.Peer{Agent: "taker", Machine: "m", Session: "s"}, func(_ string, m peers.Message) error {
+			if m.Content == "refuse" {
+				return errors.New("runtime down")
+			}
+			return nil
+		})
+	}()
+	defer func() { cancel(); <-done }()
 	shownBy := func(id string) string {
 		st, err := c.Status(context.Background(), id)
 		if err != nil || st.Shown == nil {

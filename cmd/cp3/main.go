@@ -561,7 +561,7 @@ func cmdWatch(args []string) {
 		cwd, _ := os.Getwd()
 		p := peers.Peer{Agent: *as, Machine: host, Cwd: cwd, Session: fmt.Sprintf("watch-%d", os.Getpid())}
 		claimOrExit(ctx, c, p, "watch")
-		defer c.Deregister(context.Background(), *as)
+		defer c.Release(context.Background(), p)
 		go func() {
 			tk := time.NewTicker(15 * time.Second)
 			defer tk.Stop()
@@ -629,7 +629,7 @@ func cmdRegister(args []string) {
 	for {
 		select {
 		case <-ctx.Done():
-			_ = c.Deregister(context.Background(), *agent)
+			_ = c.Release(context.Background(), p)
 			fmt.Printf("deregistered %s\n", *agent)
 			return
 		case <-ticker.C:

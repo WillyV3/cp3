@@ -766,6 +766,7 @@ func (c *Client) Heartbeat(ctx context.Context, agent, session, title, state str
 }
 
 // Deregister removes presence and emits a deregister event.
+// Unconditional: reserved for operator commands (`cp3 release`) that force-free a name.
 func (c *Client) Deregister(ctx context.Context, agent string) error {
 	kv, err := c.kvBucket(ctx)
 	if err != nil {
@@ -782,6 +783,53 @@ func (c *Client) Deregister(ctx context.Context, agent string) error {
 		return fmt.Errorf("deregister %s: %w", agent, err)
 	}
 	return c.publish(ctx, "peers.lifecycle.deregister", EventDeregister, agent, map[string]string{"agent": agent})
+}
+
+// Release gives up p's name only while p's session still holds each record:
+// presence first, then the lease, each guarded by LastRevision so a concurrent
+// claim wins. A deregister event is published only if something was deleted.
+func (c *Client) Release(ctx context.Context, p Peer) error {
+	if p.Agent == "" || p.Session == "" {
+		return nil
+	}
+	kv, err := c.kvBucket(ctx)
+	if err != nil {
+		return err
+	}
+	pDel, perr := deleteOwned(ctx, kv, p.Agent, p.Session)
+	var lDel bool
+	leases, lerr := c.leaseBucket(ctx)
+	if lerr == nil {
+		lDel, lerr = deleteOwned(ctx, leases, p.Agent, p.Session)
+	}
+	if err := errors.Join(perr, lerr); err != nil {
+		return fmt.Errorf("release %s: %w", p.Agent, err)
+	}
+	if pDel || lDel {
+		return c.publish(ctx, "peers.lifecycle.deregister", EventDeregister, p.Agent, map[string]string{"agent": p.Agent})
+	}
+	return nil
+}
+
+func deleteOwned(ctx context.Context, kv jetstream.KeyValue, agent, session string) (bool, error) {
+	e, err := kv.Get(ctx, agent)
+	if errors.Is(err, jetstream.ErrKeyNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var h Peer
+	if json.Unmarshal(e.Value(), &h) != nil || h.Session != session {
+		return false, nil
+	}
+	if err := kv.Delete(ctx, agent, jetstream.LastRevision(e.Revision())); err != nil {
+		if errors.Is(err, jetstream.ErrKeyExists) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
 }
 
 // Peers returns everyone currently present (KV projection = live view).

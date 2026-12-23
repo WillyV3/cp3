@@ -101,7 +101,7 @@ func heartbeat(ctx context.Context, cancel context.CancelCauseFunc, c *peers.Cli
 	for {
 		select {
 		case <-ctx.Done():
-			c.Deregister(context.Background(), p.Agent)
+			c.Release(context.Background(), p)
 			return
 		case <-tk.C:
 			err := c.Heartbeat(ctx, p.Agent, p.Session, "", "")
