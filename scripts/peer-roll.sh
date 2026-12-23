@@ -18,6 +18,17 @@
 #   ROLL_PLUGIN   Plugin name to display from `claude plugin list` in step 4
 #                 (default: parsed from ROLL_UPDATE, else pi@pi-subagent).
 #   ROLL_CP3      Path to cp3 binary (default: resolved from PATH).
+#
+# Mac and Inspiron (manual):
+#   This script only rolls peers on the local machine. For a peer on macbook1
+#   or inspiron-omarchy, run these steps on that machine:
+#   1. Confirm the peer is idle with an empty prompt box and a clean git tree.
+#   2. Run once:
+#        claude plugin marketplace update pi-subagent && claude plugin update pi@pi-subagent
+#   3. In the peer's pane, run /exit and note the conversation id from the
+#      "Resume this session with" line Claude prints on exit, then relaunch:
+#        cp3 run --as <name> --resume <conversation id> <its original flags>
+#   4. Confirm with `cp3 peers --json` (name up, new pid) and `claude plugin list`.
 
 set -euo pipefail
 
@@ -73,7 +84,7 @@ if [ -z "$CP3_CMD" ] || [ ! -x "$CP3_CMD" ]; then
   echo "step 1 [preflight]: REFUSED — cp3 binary not found on PATH" >&2
   exit 1
 fi
-for dep in jq tmux ps awk; do
+for dep in jq tmux ps awk python3; do
   if ! command -v "$dep" >/dev/null 2>&1; then
     echo "step 1 [preflight]: REFUSED — required tool '$dep' not found on PATH" >&2
     exit 1
@@ -371,6 +382,133 @@ proc_env_val() {
   return 1
 }
 
+# Inspects `tmux capture-pane -p -e` output for the Claude Code input box
+# (between the last two horizontal rules, after the `❯` or `>` marker).
+# Exits 0 iff the box is empty or contains only a dim/grey placeholder
+# suggestion; otherwise prints up to 60 chars of the unsent text and exits 1.
+check_prompt_box_empty() {
+  python3 -c '
+import re, sys
+
+raw = sys.stdin.buffer.read().decode("utf-8", "replace")
+lines = raw.splitlines()
+
+ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+sgr_re = re.compile(r"\x1b\[([0-9;]*)m")
+rule_re = re.compile(r"^[─━═\-]{10,}$")
+
+def strip_ansi(s):
+    return ansi_re.sub("", s)
+
+rules = [i for i, ln in enumerate(lines) if rule_re.match(strip_ansi(ln).strip())]
+if len(rules) < 2:
+    print("(could not locate prompt box rules)")
+    sys.exit(1)
+
+r1, r2 = rules[-2], rules[-1]
+box_lines = lines[r1 + 1 : r2]
+if not box_lines:
+    print("(empty region between prompt box rules)")
+    sys.exit(1)
+
+def apply_sgr(params, dim, rev, grey):
+    codes = [int(x) if x else 0 for x in params.split(";")] if params else [0]
+    i = 0
+    while i < len(codes):
+        c = codes[i]
+        if c == 0:
+            dim = rev = grey = False
+        elif c == 2:
+            dim = True
+        elif c == 22:
+            dim = False
+        elif c == 7:
+            rev = True
+        elif c == 27:
+            rev = False
+        elif c == 90:
+            grey = True
+        elif c == 39 or (30 <= c <= 37) or (91 <= c <= 97):
+            grey = False
+        elif c == 38:
+            if i + 2 < len(codes) and codes[i + 1] == 5:
+                n = codes[i + 2]
+                grey = (232 <= n <= 250)
+                i += 2
+            elif i + 4 < len(codes) and codes[i + 1] == 2:
+                r, g, b = codes[i + 2], codes[i + 3], codes[i + 4]
+                avg = (r + g + b) / 3.0
+                grey = (max(r, g, b) - min(r, g, b) <= 25) and (60 <= avg <= 185)
+                i += 4
+        i += 1
+    return dim, rev, grey
+
+# Track SGR state starting from the top rule line so carried attributes are accurate.
+dim = rev = grey = False
+for m in sgr_re.finditer(lines[r1]):
+    dim, rev, grey = apply_sgr(m.group(1), dim, rev, grey)
+
+marker_found = False
+plain_chars = []
+vis_styles = []
+
+for idx, ln in enumerate(box_lines):
+    pos = 0
+    n = len(ln)
+    while pos < n:
+        if ln[pos] == "\x1b":
+            m = sgr_re.match(ln, pos)
+            if m:
+                dim, rev, grey = apply_sgr(m.group(1), dim, rev, grey)
+                pos = m.end()
+                continue
+            m2 = ansi_re.match(ln, pos)
+            if m2:
+                pos = m2.end()
+                continue
+        ch = ln[pos]
+        pos += 1
+        is_ws = ch.isspace() or ch == "\u00a0"
+        if not marker_found:
+            if is_ws:
+                continue
+            if ch in ("❯", ">"):
+                marker_found = True
+                continue
+            preview = re.sub(r"\s+", " ", strip_ansi(" ".join(box_lines))).strip()[:60]
+            print(preview or "(unexpected prompt box layout)")
+            sys.exit(1)
+        plain_chars.append(" " if is_ws else ch)
+        if not is_ws:
+            vis_styles.append((dim or grey, rev))
+    if marker_found and idx + 1 < len(box_lines):
+        plain_chars.append(" ")
+
+if not marker_found:
+    print("(prompt marker not found in input box)")
+    sys.exit(1)
+
+if not vis_styles:
+    sys.exit(0)
+
+# Empty only if every visible char is dim/grey, OR (Claude Code placeholder
+# format) char 0 is the reverse-video cursor and all remaining visible chars
+# (>= 1) are dim/grey. Anything uncertain fails closed.
+all_dim = all(dg for dg, _ in vis_styles)
+placeholder_with_cursor = (
+    len(vis_styles) >= 2
+    and vis_styles[0][1]
+    and all(dg for dg, _ in vis_styles[1:])
+)
+if all_dim or placeholder_with_cursor:
+    sys.exit(0)
+
+preview = re.sub(r"\s+", " ", "".join(plain_chars)).strip()[:60]
+print(preview)
+sys.exit(1)
+'
+}
+
 # Extracts the updated plugin spec (e.g. pi@pi-subagent) from ROLL_PLUGIN or ROLL_UPDATE.
 resolve_plugin_name() {
   if [ -n "${ROLL_PLUGIN:-}" ]; then
@@ -477,6 +615,14 @@ BUSY_MATCH=$(printf '%s\n' "$PANE_TAIL" | grep -iE 'esc to interrupt|ctrl[+-]c t
 if [ -n "$BUSY_MATCH" ]; then
   BUSY_TRIM=$(printf '%s' "$BUSY_MATCH" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
   die_step 1 preflight "REFUSED — pane $PANE_LOC shows busy marker: $BUSY_TRIM"
+fi
+
+# Check that the Claude Code input box has no unsent text (greyed placeholders allowed).
+PANE_ANSI=$(tmx capture-pane -t "$PANE_ID" -p -e 2>/dev/null) || \
+  die_step 1 preflight "REFUSED — failed to capture ANSI tmux pane $PANE_ID ($PANE_LOC)"
+UNSENT_TEXT=""
+if ! UNSENT_TEXT=$(printf '%s\n' "$PANE_ANSI" | check_prompt_box_empty); then
+  die_step 1 preflight "REFUSED — $PEER has unsent text in its prompt box: $UNSENT_TEXT"
 fi
 
 # Check git working tree if cwd is inside a git repo.
