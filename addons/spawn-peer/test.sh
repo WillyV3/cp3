@@ -5,6 +5,7 @@
 # (so nothing else may be listening on port 4222), with stand-ins for claude,
 # opencode and codex. Takes about a minute: one case waits out the 45s timeout.
 set -u
+ENTR0=$(pgrep -xc entr || true)
 ADDON=${1:-$(cd "$(dirname "$0")" && pwd)/spawn-peer}
 REALCP3=$(command -v cp3)
 T=$(mktemp -d /tmp/sp.XXXXXX) || exit 1
@@ -101,6 +102,12 @@ rm -f "$T/fakecp3" "$T/launched" "$T/prelaunch"
 run "$ADDON" zz-stuck "$T/p8"
 ok "9 never registers: exit" $rc 1; has "9 says to attach" "$out" "tmux attach -t '=zz-stuck'"
 tmux has-session -t '=zz-stuck' 2>/dev/null; ok "9 session kept for the user" $? 0
+
+ENTR1=$(pgrep -xc entr || true)
+if [ "${ENTR1:-0}" -gt "${ENTR0:-0}" ]; then
+  fail=$((fail+1))
+  echo "FAIL: tmux test servers leaked entr processes"
+fi
 
 echo "RESULT pass=$pass fail=$fail"
 [ "$fail" = 0 ]

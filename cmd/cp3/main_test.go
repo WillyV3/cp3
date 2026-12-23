@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -70,5 +71,16 @@ func testMain(m *testing.M) int {
 	os.Setenv("HOME", filepath.Join(root, "home"))
 	os.Setenv("SHELL", "/bin/bash")
 	os.Setenv("PATH", standinDir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	return m.Run()
+	before := countEntr()
+	code := m.Run()
+	if after := countEntr(); after > before {
+		fmt.Fprintf(os.Stderr, "tmux test servers leaked %d entr processes (a test server loaded a tmux config)\n", after-before)
+		return 1
+	}
+	return code
+}
+
+func countEntr() int {
+	out, _ := exec.Command("pgrep", "-x", "entr").Output()
+	return bytes.Count(out, []byte{'\n'})
 }
