@@ -148,3 +148,42 @@ func TestClaimDuringReclaimEndsOnTheClaimedName(t *testing.T) {
 		}
 	}
 }
+
+// A reconnect read the name, then tryReclaim switched to another before the
+// reconnect's claim came back taken. The name the session holds now is not
+// lost: its consumer keeps running and the session keeps the name.
+func TestNameLostSparesANameTakenSince(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := &server{me: "repaired", post: func(string) error { return nil }}
+	stopped := false
+	s.pushCancel = func() { stopped = true }
+
+	s.nameLost("temporary", peers.ErrNameTaken)
+
+	if stopped {
+		t.Error("the consumer for the name this session now holds was stopped")
+	}
+	if s.name() != "repaired" {
+		t.Errorf("session lost the name it holds now: %q", s.name())
+	}
+}
+
+// The same race one step earlier: the reconnect's claim runs after the switch.
+// It does nothing; the switch claimed the new name a moment ago.
+func TestReassertSkipsANameTheSessionLeft(t *testing.T) {
+	s, _ := testServer(t, "")
+	ctx := context.Background()
+	s.setName("repaired")
+	if skipped, err := s.reassert(ctx, "temporary", "reconnect"); err != nil || !skipped {
+		t.Fatalf("skipped=%v err=%v", skipped, err)
+	}
+	list, err := s.c.Peers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range list {
+		if p.Agent == "temporary" || p.Agent == "repaired" {
+			t.Errorf("reassert for a name the session had left claimed %q", p.Agent)
+		}
+	}
+}

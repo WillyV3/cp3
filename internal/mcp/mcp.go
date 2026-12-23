@@ -581,20 +581,20 @@ func (s *server) tick(ctx context.Context) {
 		return
 	}
 	if errors.Is(err, peers.ErrNameLost) {
-		s.nameLost(err)
+		s.nameLost(cur, err)
 		return // tryReclaim keeps working the repair on the next tick
 	}
 	// Expired (machine slept past the TTL) or transient: reclaim.
-	skipped, cerr := s.reassert(ctx, "lapse")
+	skipped, cerr := s.reassert(ctx, cur, "lapse")
 	if skipped {
 		return // the reconnect path re-asserted it a moment ago; heartbeat again next tick
 	}
 	if cerr != nil {
 		if errors.Is(cerr, peers.ErrNameTaken) {
-			s.nameLost(cerr)
+			s.nameLost(cur, cerr)
 			return
 		}
-		logf("heartbeat %s: %v (reclaim: %v)", s.name(), err, cerr)
+		logf("heartbeat %s: %v (reclaim: %v)", cur, err, cerr)
 		return
 	}
 	logf("presence for %q had lapsed (%v); claimed it again", cur, err)
@@ -602,12 +602,14 @@ func (s *server) tick(ctx context.Context) {
 
 var procStart = time.Now()
 
-// reassert claims the name again after a lapse or a reconnect, unless the
-// other path did so in the last ten seconds.
-func (s *server) reassert(ctx context.Context, why string) (skipped bool, err error) {
+// reassert claims name again after a lapse or a reconnect, unless the other
+// path did so in the last ten seconds or the session has moved to another
+// name since the caller read it: the switch just claimed that one, and an
+// error here must be about the name the caller will hand to nameLost.
+func (s *server) reassert(ctx context.Context, name, why string) (skipped bool, err error) {
 	s.claimMu.Lock()
 	defer s.claimMu.Unlock()
-	if s.justAsserted() {
+	if s.name() != name || s.justAsserted() {
 		return true, nil
 	}
 	if _, err := s.c.Claim(ctx, s.peer(why)); err != nil {
@@ -626,9 +628,9 @@ func (s *server) reconnected(ctx context.Context) {
 	}
 	rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
 	defer rcancel()
-	skipped, err := s.reassert(rctx, "reconnect")
+	skipped, err := s.reassert(rctx, n, "reconnect")
 	if errors.Is(err, peers.ErrNameTaken) {
-		s.nameLost(err)
+		s.nameLost(n, err)
 	} else if err == nil && !skipped {
 		s.writeState()
 		logf("reconnected, presence re-asserted for %q", n)
@@ -643,18 +645,21 @@ func (s *server) justAsserted() bool {
 }
 
 // nameLost stops inbox consumption (two sessions draining one durable inbox
-// split the messages) and tells the live session in plain language.
-func (s *server) nameLost(cause error) {
+// split the messages) and tells the live session in plain language. lost is
+// the name the caller found taken; if the session has switched names since,
+// the one it holds now is not lost and nothing happens. (Quoting lost, not a
+// read after setName(""), is also what keeps the notice from saying `""`.)
+func (s *server) nameLost(lost string, cause error) {
+	s.claimMu.Lock()
+	if s.name() != lost {
+		s.claimMu.Unlock()
+		logf("%q was taken (%v), but this session has moved to %q since", lost, cause, s.name())
+		return
+	}
 	s.setPushCancel(nil)
-	// Capture the name BEFORE clearing it — the notice below needs to say
-	// what was lost. Reading s.me after setName("") is why the takeover
-	// notice rendered `Your peer name ""`: the field it quoted had already
-	// been zeroed by the very next line. Same fix covers a second bug: s.me
-	// is a bare field read outside the mutex name()/setName() guard; the
-	// captured local closes that race too.
-	lost := s.name()
 	s.setName("") // ephemeral until tryReclaim wins the name back
 	s.writeState()
+	s.claimMu.Unlock()
 	logf("NAME LOST: %v — inbox consumption stopped", cause)
 	s.notice(fmt.Sprintf("Your peer name %q is now held by another session (%v). You have stopped receiving peer messages to avoid splitting the inbox. You can still send. No action needed: this session keeps watching and will re-claim the name automatically the moment it frees.", lost, cause))
 }

@@ -17,7 +17,7 @@ func TestNameLostNoticeNamesTheLostIdentity(t *testing.T) {
 	var posted string
 	s := &server{me: "inspiron-omarchy-main", post: func(text string) error { posted = text; return nil }}
 
-	s.nameLost(errors.New("inspiron-omarchy-main held by session s-93220 on inspiron-omarchy: agent name now held by another session"))
+	s.nameLost("inspiron-omarchy-main", errors.New("inspiron-omarchy-main held by session s-93220 on inspiron-omarchy: agent name now held by another session"))
 
 	if strings.Contains(posted, `peer name "" is`) {
 		t.Fatalf("regression: notice quotes an empty name: %s", posted)
