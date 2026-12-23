@@ -117,10 +117,10 @@ descends_from() {
 
 # Resolves a session file's tmux field ("session:@W.%P") against this tmux server
 # and verifies the pane is an ancestor of pid (mirrors restore.go:tmuxPosition).
-# Sets: PANE_ID, PANE_SESS, PANE_WIN, PANE_IDX.
+# Sets: PANE_ID, PANE_SESS, PANE_WIN, PANE_IDX, PANE_PID.
 resolve_tmux_pane() {
   local pid=$1 field=$2
-  PANE_ID="" PANE_SESS="" PANE_WIN="" PANE_IDX=""
+  PANE_ID="" PANE_SESS="" PANE_WIN="" PANE_IDX="" PANE_PID=""
   if [[ "$field" != *.* ]]; then
     return 1
   fi
@@ -141,6 +141,7 @@ resolve_tmux_pane() {
   PANE_SESS="$sess"
   PANE_WIN="$win"
   PANE_IDX="$pane"
+  PANE_PID="$ppid"
   return 0
 }
 
@@ -460,6 +461,7 @@ OLD_MCP_PID="$FOUND_MCP_PID"
 resolve_tmux_pane "$OLD_PID" "$CLAUDE_TMUX" || \
   die_step 1 preflight "REFUSED — pane from '$CLAUDE_TMUX' does not hold pid $OLD_PID on tmux server (${ROLL_TMUX:-default})"
 PANE_LOC="${PANE_SESS}:${PANE_WIN}.${PANE_IDX}"
+OLD_PANE_PID="$PANE_PID"
 
 # Check visible pane bottom lines for Claude busy indicators.
 PANE_CAPTURE=$(tmx capture-pane -t "$PANE_ID" -p 2>/dev/null) || \
@@ -506,8 +508,9 @@ if [ "${#TRANSCRIPTS[@]}" -eq 0 ]; then
   die_step 1 preflight "REFUSED — no transcript file found for conversation '$CONV_ID' under $HOME/.claude/projects/*/"
 fi
 
-# Collect broker env overrides to preserve across tmux respawn-pane.
+# Collect broker env overrides to preserve across restart.
 ENV_FLAGS=()
+ENV_PAIRS=()
 for ev in NATS_URL NATS_TOKEN NATS_TOKEN_FILE NATS_CREDS; do
   val="${!ev:-}"
   if [ -z "$val" ]; then
@@ -515,6 +518,7 @@ for ev in NATS_URL NATS_TOKEN NATS_TOKEN_FILE NATS_CREDS; do
   fi
   if [ -n "$val" ]; then
     ENV_FLAGS+=(-e "${ev}=${val}")
+    ENV_PAIRS+=("${ev}=${val}")
   fi
 done
 
@@ -522,6 +526,15 @@ RUN_ARGS=("run" "--as" "$PEER" "--resume" "$CONV_ID")
 if [ "${#RESUME_FLAGS[@]}" -gt 0 ]; then
   RUN_ARGS+=("${RESUME_FLAGS[@]}")
 fi
+CMD_WORDS=()
+if [ "${#ENV_PAIRS[@]}" -gt 0 ]; then
+  CMD_WORDS+=(env "${ENV_PAIRS[@]}")
+fi
+CMD_WORDS+=("$CP3_CMD" "${RUN_ARGS[@]}")
+printf -v RELAUNCH_CMD '%q ' "${CMD_WORDS[@]}"
+RELAUNCH_CMD="${RELAUNCH_CMD% }"
+printf -v QUOTED_CWD '%q' "$CLAUDE_CWD"
+RELAUNCH_LINE="cd ${QUOTED_CWD} && ${RELAUNCH_CMD}"
 PLUGIN_SPEC=$(resolve_plugin_name)
 
 printf 'step 1 [preflight]: ok — %s (pid=%s, pane=%s [%s], conv=%s, cwd=%s)\n' \
@@ -556,10 +569,20 @@ printf 'step 2 [update]: ok — ran ROLL_UPDATE (%s)\n' "$ROLL_UPDATE"
 # STEP 3: RESTART ON THE SAME CONVERSATION
 # ============================================================================
 
-# End the old Claude process cleanly so it flushes state and cp3 mcp deregisters.
+# If Claude is the pane's own process (no enclosing shell), keep the pane alive
+# on exit so we can respawn it cleanly in place.
+SET_REMAIN=0
+if [ "$OLD_PID" = "$OLD_PANE_PID" ]; then
+  if tmx set-option -p -t "$PANE_ID" remain-on-exit on 2>/dev/null; then
+    SET_REMAIN=1
+  fi
+fi
+
+# End the old Claude process cleanly via SIGTERM only; fail loudly if it ignores it.
+SIGTERM_WAIT_SECS=15
 kill -TERM "$OLD_PID" 2>/dev/null || true
 dead=0
-for _ in $(seq 1 75); do
+for _ in $(seq 1 $((SIGTERM_WAIT_SECS * 5))); do
   if ! kill -0 "$OLD_PID" 2>/dev/null; then
     dead=1
     break
@@ -567,19 +590,11 @@ for _ in $(seq 1 75); do
   sleep 0.2
 done
 if [ "$dead" -ne 1 ]; then
-  # Give a polite Ctrl-C in the pane as a second nudge if SIGTERM was caught.
-  tmx send-keys -t "$PANE_ID" C-c 2>/dev/null || true
-  sleep 0.5
-  kill -TERM "$OLD_PID" 2>/dev/null || true
-  for _ in $(seq 1 25); do
-    if ! kill -0 "$OLD_PID" 2>/dev/null; then
-      dead=1
-      break
-    fi
-    sleep 0.2
-  done
+  if [ "$SET_REMAIN" -eq 1 ]; then
+    tmx set-option -p -u -t "$PANE_ID" remain-on-exit 2>/dev/null || true
+  fi
+  die_step 3 restart "FAILED — pid $OLD_PID did not exit on SIGTERM within ${SIGTERM_WAIT_SECS}s"
 fi
-[ "$dead" -eq 1 ] || die_step 3 restart "FAILED — old claude pid $OLD_PID did not exit cleanly"
 
 # Wait briefly for old cp3 mcp to exit and deregister so step 4 won't see stale presence.
 if [[ "${OLD_MCP_PID:-}" =~ ^[0-9]+$ ]]; then
@@ -594,19 +609,49 @@ for _ in $(seq 1 25); do
   sleep 0.2
 done
 
-# Relaunch in the exact same pane (mirrors restore.go:launchArgv).
-SH_BIN="${SHELL:-/bin/sh}"
-SH_BASE=$(basename "$SH_BIN")
-if [ "$SH_BASE" = "bash" ] || [ "$SH_BASE" = "zsh" ]; then
-  tmx respawn-pane -k -t "$PANE_ID" -c "$CLAUDE_CWD" "${ENV_FLAGS[@]}" \
-    "$SH_BIN" -ic '"$0" "$@"; exec "$SHELL" -i' \
-    "$CP3_CMD" "${RUN_ARGS[@]}" || \
-    die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC)"
+# Inspect the pane: if alive with a shell, relaunch via send-keys to preserve the
+# pane's shell; use respawn-pane only when the pane is dead or had no shell.
+PANE_DEAD="" PANE_CMD=""
+for _ in $(seq 1 10); do
+  pane_info=$(tmx display-message -p -t "$PANE_ID" '#{pane_dead}:#{pane_current_command}' 2>/dev/null || true)
+  PANE_DEAD="${pane_info%%:*}"
+  PANE_CMD="${pane_info#*:}"
+  if [ "$PANE_DEAD" = "1" ]; then
+    break
+  fi
+  case "${PANE_CMD#-}" in
+    bash|zsh|fish|sh) break ;;
+  esac
+  sleep 0.2
+done
+
+LAUNCH_PATH=""
+if [ "$PANE_DEAD" != "1" ] && [[ "${PANE_CMD#-}" =~ ^(bash|zsh|fish|sh)$ ]]; then
+  LAUNCH_PATH="send-keys into ${PANE_CMD}"
+  tmx send-keys -t "$PANE_ID" -l -- "$RELAUNCH_LINE" || \
+    die_step 3 restart "FAILED — tmux send-keys failed for $PANE_ID ($PANE_LOC)"
+  tmx send-keys -t "$PANE_ID" Enter || \
+    die_step 3 restart "FAILED — tmux send-keys Enter failed for $PANE_ID ($PANE_LOC)"
+elif [ "$PANE_DEAD" = "1" ] || [ "$OLD_PID" = "$OLD_PANE_PID" ]; then
+  LAUNCH_PATH="respawn-pane"
+  SH_BIN="${SHELL:-/bin/sh}"
+  SH_BASE=$(basename "$SH_BIN")
+  if [ "$SH_BASE" = "bash" ] || [ "$SH_BASE" = "zsh" ]; then
+    tmx respawn-pane -k -t "$PANE_ID" -c "$CLAUDE_CWD" "${ENV_FLAGS[@]}" \
+      "$SH_BIN" -ic '"$0" "$@"; exec "$SHELL" -i' \
+      "$CP3_CMD" "${RUN_ARGS[@]}" || \
+      die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC)"
+  else
+    tmx respawn-pane -k -t "$PANE_ID" -c "$CLAUDE_CWD" "${ENV_FLAGS[@]}" \
+      /bin/sh -c '"$0" "$@"; exec "${SHELL:-/bin/sh}"' \
+      "$CP3_CMD" "${RUN_ARGS[@]}" || \
+      die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC)"
+  fi
+  if [ "$SET_REMAIN" -eq 1 ]; then
+    tmx set-option -p -u -t "$PANE_ID" remain-on-exit 2>/dev/null || true
+  fi
 else
-  tmx respawn-pane -k -t "$PANE_ID" -c "$CLAUDE_CWD" "${ENV_FLAGS[@]}" \
-    /bin/sh -c '"$0" "$@"; exec "${SHELL:-/bin/sh}"' \
-    "$CP3_CMD" "${RUN_ARGS[@]}" || \
-    die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC)"
+  die_step 3 restart "FAILED — pane $PANE_LOC is alive running '${PANE_CMD:-unknown}' (not a shell) after pid $OLD_PID exited"
 fi
 
 # Auto-answer the dev-channels (or folder-trust) prompt like spawn-peer.
@@ -625,8 +670,8 @@ for _ in $(seq 1 40); do
   sleep 0.5
 done
 
-printf 'step 3 [restart]: ok — stopped pid %s and relaunched %s in %s (--resume %s%s%s)\n' \
-  "$OLD_PID" "$PEER" "$PANE_LOC" "${CONV_ID:0:8}" \
+printf 'step 3 [restart]: ok — stopped pid %s and relaunched %s in %s via %s (--resume %s%s%s)\n' \
+  "$OLD_PID" "$PEER" "$PANE_LOC" "$LAUNCH_PATH" "${CONV_ID:0:8}" \
   "${RESUME_FLAGS[*]:+ ${RESUME_FLAGS[*]}}" \
   "$([ "$PROMPT_ANSWERED" -eq 1 ] && echo ', answered prompt' || true)"
 
