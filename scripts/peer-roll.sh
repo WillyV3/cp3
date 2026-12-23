@@ -508,9 +508,9 @@ if [ "${#TRANSCRIPTS[@]}" -eq 0 ]; then
   die_step 1 preflight "REFUSED — no transcript file found for conversation '$CONV_ID' under $HOME/.claude/projects/*/"
 fi
 
-# Collect broker env overrides to preserve across restart.
+# Collect broker env overrides only for the respawn-pane path (-e sets the pane
+# environment without typing secrets into a shell or shell history).
 ENV_FLAGS=()
-ENV_PAIRS=()
 for ev in NATS_URL NATS_TOKEN NATS_TOKEN_FILE NATS_CREDS; do
   val="${!ev:-}"
   if [ -z "$val" ]; then
@@ -518,7 +518,6 @@ for ev in NATS_URL NATS_TOKEN NATS_TOKEN_FILE NATS_CREDS; do
   fi
   if [ -n "$val" ]; then
     ENV_FLAGS+=(-e "${ev}=${val}")
-    ENV_PAIRS+=("${ev}=${val}")
   fi
 done
 
@@ -526,11 +525,7 @@ RUN_ARGS=("run" "--as" "$PEER" "--resume" "$CONV_ID")
 if [ "${#RESUME_FLAGS[@]}" -gt 0 ]; then
   RUN_ARGS+=("${RESUME_FLAGS[@]}")
 fi
-CMD_WORDS=()
-if [ "${#ENV_PAIRS[@]}" -gt 0 ]; then
-  CMD_WORDS+=(env "${ENV_PAIRS[@]}")
-fi
-CMD_WORDS+=("$CP3_CMD" "${RUN_ARGS[@]}")
+CMD_WORDS=("$CP3_CMD" "${RUN_ARGS[@]}")
 printf -v RELAUNCH_CMD '%q ' "${CMD_WORDS[@]}"
 RELAUNCH_CMD="${RELAUNCH_CMD% }"
 printf -v QUOTED_CWD '%q' "$CLAUDE_CWD"
