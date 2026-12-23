@@ -60,7 +60,7 @@ func (s *server) writeState() {
 		return
 	}
 	os.MkdirAll(filepath.Dir(p), 0o700)
-	b, _ := json.Marshal(sessionState{Claimed: s.name(), Wanted: s.configured, MCPPID: os.Getpid()})
+	b, _ := json.Marshal(sessionState{Claimed: s.name(), Wanted: s.wanted(), MCPPID: os.Getpid()})
 	os.WriteFile(p, b, 0o600)
 	pruneStale(filepath.Dir(p))
 }

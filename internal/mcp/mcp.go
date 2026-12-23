@@ -193,14 +193,15 @@ type server struct {
 	t          *transport
 	c          *peers.Client
 	me         string // claimed name; access via name()/setName()
-	configured string // what identity resolution wanted (drift target)
+	configured string // what identity resolution wanted (drift target); access via wanted()/setWanted()
 	machine    string
 	cwd        string
 	session    string
 
-	parentPID  int                     // the claude process; keys the statusline state file
-	post       func(text string) error // puts text in front of the session (Inbox.Post)
-	pushCancel context.CancelFunc      // stops inbox consumption if the name is lost
+	parentPID    int                     // the claude process; keys the statusline state file
+	post         func(text string) error // puts text in front of the session (Inbox.Post)
+	pushCancel   context.CancelFunc      // stops inbox consumption if the name is lost; guarded by mu
+	heartbeating bool                    // true once heartbeat goroutine has started; guarded by mu
 
 	// busy is held shared by anything a reload must not cut in half: a
 	// message between its arrival and its ack, a heartbeat tick, a replay.
@@ -385,17 +386,17 @@ func Run() {
 		s.t.idle = s.maybeReload
 	}
 
-	if s.me != "" {
+	if n := s.name(); n != "" {
 		pushCtx, pushCancel := context.WithCancel(ctx)
-		s.pushCancel = pushCancel
-		go s.pushLoop(pushCtx, s.me) // inject inbound peer messages into the live session
+		s.setPushCancel(pushCancel)
+		go s.pushLoop(pushCtx, n) // inject inbound peer messages into the live session
 	}
-	if s.me != "" || s.configured != "" {
+	if s.name() != "" || s.wanted() != "" {
 		// Runs even when ephemeral: a session that WANTED a name keeps
 		// trying to pick it up as soon as it frees (zero-touch repair).
-		go s.heartbeat(ctx)
+		s.ensureHeartbeat(ctx)
 	}
-	if s.me == "" && s.configured != "" {
+	if want := s.wanted(); s.name() == "" && want != "" {
 		// Ephemeral from birth: claimIdentity already logged this to
 		// stderr, which nobody watches in a live TUI session. A session
 		// that's silently off the roster is worse than one that fails to
@@ -406,7 +407,7 @@ func Run() {
 		go func(name string) {
 			time.Sleep(replayDelay)
 			s.notifyStartupCollision(name)
-		}(s.configured)
+		}(want)
 	}
 
 	// Laptop wake / server bounce: re-assert presence the moment the
@@ -467,13 +468,46 @@ func (s *server) setName(n string) {
 	s.mu.Unlock()
 }
 
+func (s *server) wanted() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.configured
+}
+
+func (s *server) setWanted(n string) {
+	s.mu.Lock()
+	s.configured = n
+	s.mu.Unlock()
+}
+
+func (s *server) setPushCancel(cancel context.CancelFunc) {
+	s.mu.Lock()
+	old := s.pushCancel
+	s.pushCancel = cancel
+	s.mu.Unlock()
+	if old != nil {
+		old()
+	}
+}
+
+func (s *server) ensureHeartbeat(ctx context.Context) {
+	s.mu.Lock()
+	if s.heartbeating {
+		s.mu.Unlock()
+		return
+	}
+	s.heartbeating = true
+	s.mu.Unlock()
+	go s.heartbeat(ctx)
+}
+
 // tryReclaim is the zero-touch identity repair: while claimed ≠ configured,
 // each heartbeat tick tries the configured name; the moment it frees (old
 // holder released or expired) we take it, move the inbox, drop the suffix,
 // and tell the session. Claim is only-if-free + CAS heartbeats, so there is
 // no fight risk — just a quiet upgrade.
 func (s *server) tryReclaim(ctx context.Context) {
-	want := s.configured
+	want := s.wanted()
 	cur := s.name()
 	if want == "" || cur == want {
 		return
@@ -485,11 +519,8 @@ func (s *server) tryReclaim(ctx context.Context) {
 	}
 	old := cur
 	s.setName(want)
-	if s.pushCancel != nil {
-		s.pushCancel() // stop draining inbox-<suffix>
-	}
 	pushCtx, cancel := context.WithCancel(ctx)
-	s.pushCancel = cancel
+	s.setPushCancel(cancel) // stop draining inbox-<suffix>
 	go s.pushLoop(pushCtx, want)
 	was := fmt.Sprintf("you were temporarily %q", old)
 	if old == "" {
@@ -592,9 +623,7 @@ func (s *server) justAsserted() bool {
 // nameLost stops inbox consumption (two sessions draining one durable inbox
 // split the messages) and tells the live session in plain language.
 func (s *server) nameLost(cause error) {
-	if s.pushCancel != nil {
-		s.pushCancel()
-	}
+	s.setPushCancel(nil)
 	// Capture the name BEFORE clearing it — the notice below needs to say
 	// what was lost. Reading s.me after setName("") is why the takeover
 	// notice rendered `Your peer name ""`: the field it quoted had already
@@ -902,18 +931,12 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 			toolErr(s.t, id, "claim failed: %v", err)
 			return
 		}
-		wasEphemeral := s.name() == ""
 		s.setName(a.Name)
-		s.configured = a.Name
-		if s.pushCancel != nil {
-			s.pushCancel() // stop draining the old name's inbox
-		}
+		s.setWanted(a.Name)
 		pushCtx, cancel := context.WithCancel(ctx)
-		s.pushCancel = cancel
+		s.setPushCancel(cancel) // stop draining the old name's inbox
 		go s.pushLoop(pushCtx, a.Name)
-		if wasEphemeral {
-			go s.heartbeat(ctx) // named for the first time: start presence upkeep
-		}
+		s.ensureHeartbeat(ctx) // start presence upkeep if none is running yet
 		s.writeState()
 		toolText(s.t, id, "Claimed agent name %q for this session.", a.Name)
 
