@@ -77,6 +77,12 @@ flick) # a link that drops for just under ten seconds: one read times out, the n
 	;;
 reload) # the holder's binary is replaced under it, again and again, with a twin waiting for its name
 	A=${RELOAD_A:?set RELOAD_A and RELOAD_B to two cp3 builds with different versions} B=${RELOAD_B:?set RELOAD_A and RELOAD_B}
+	VA=$("$A" version 2>/dev/null | awk 'NR==1 {print $2}')
+	VB=$("$B" version 2>/dev/null | awk 'NR==1 {print $2}')
+	if [ -z "$VA" ] || [ -z "$VB" ] || [ "$VA" = "$VB" ]; then
+		say "RELOAD_A ($A -> [${VA:-empty}]) and RELOAD_B ($B -> [${VB:-empty}]) must report non-empty distinct versions"
+		exit 1
+	fi
 	mkdir -p "$H/bin"; cp "$A" "$H/bin/cp3"
 	install_bin() { cp "$1" "$H/bin/cp3.new" && mv "$H/bin/cp3.new" "$H/bin/cp3"; }
 	ver() { cp3 peers --json 2>/dev/null | /usr/bin/python3 -I -c 'import json,sys
@@ -89,7 +95,7 @@ for p in json.load(sys.stdin):
 	say "start: $(roster) version [$(ver)] holder pid $HP"
 	fail=0
 	for i in $(seq "${CYCLES:-20}"); do
-		if [ $((i % 2)) = 1 ]; then new=$B want=reload-B; else new=$A want=reload-A; fi
+		if [ $((i % 2)) = 1 ]; then new=$B want=$VB; else new=$A want=$VA; fi
 		ask "$i"                                   # a request just before the swap
 		install_bin "$new"
 		( sleep $((RANDOM % 22)); ask $((1000 + i)) ) & j1=$!   # a request somewhere inside the reload window
@@ -107,7 +113,7 @@ for p in json.load(sys.stdin):
 	say "RESULT ${CYCLES:-20} swaps: failed reloads $fail, same pid $(kill -0 "$HP" 2>/dev/null && echo yes || echo NO), requests/mail lost $lost duplicated $dup, roster [$(roster)] version [$(ver)]"
 
 	# half a request is in the server's hands: no reload until the line is complete
-	cur=$(ver); [ "$cur" = "omarchy reload-A" ] && { new=$B want=reload-B; } || { new=$A want=reload-A; }
+	cur=$(ver); [ "$cur" = "omarchy $VA" ] && { new=$B want=$VB; } || { new=$A want=$VA; }
 	printf '{"jsonrpc":"2.0","id":7001,"me' >"$H/omarchy.in"; sleep 1
 	install_bin "$new"; sleep 35
 	say "RESULT half a request pending for 35s after a swap: version [$(ver)] (want unchanged [$cur]), answers so far $(answers 7001)"
@@ -120,7 +126,7 @@ for p in json.load(sys.stdin):
 	say "RESULT truncated binary for 35s: version [$(ver)] (want [$cur]), pid alive $(kill -0 "$HP" 2>/dev/null && echo yes || echo NO), still answers: $(answers 7002), log: $(grep -c 'not reloading' "$H/omarchy.log")"
 
 	# the broker is away when the new binary lands: nothing happens until it is back
-	[ "$cur" = "omarchy reload-A" ] && { new=$B want=reload-B; } || { new=$A want=reload-A; }
+	[ "$cur" = "omarchy $VA" ] && { new=$B want=$VB; } || { new=$A want=$VA; }
 	kill "$SRV"; wait "$SRV" 2>/dev/null
 	install_bin "$new"; sleep 35
 	say "RESULT broker down 35s after a swap: holder is still the old image: $( [ -e /proc/$HP/exe ] && readlink /proc/$HP/exe | grep -c deleted || echo n/a-on-macos) (want 1)"
@@ -163,7 +169,11 @@ state) # queued mail: the holder is asleep, then gone
 	say "RESULT holder killed, presence lapsed: [$(roster)]; a claim from another machine: $("${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent astrobot -session s-x 2>&1 | head -1 | cut -c1-90)"
 	TMPP=$(peer omarchy "$URL"); say "RESULT release of a live name: $(cp3 release astrobot 2>&1 | cut -c1-90)"; kill -9 "$TMPP"; sleep 35
 	cp3 release astrobot
-	timeout 3 "${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent astrobot -session s-x 2>&1 | head -1 | sed 's/^/    after release: /'
+	after=$(timeout 3 "${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent astrobot -session s-x 2>&1 | head -1 || true)
+	case $after in
+		"registered astrobot"|"registered astrobot "*) say "RESULT after release: $after" ;;
+		*) say "RESULT after release: FAILED (want registered astrobot, got [${after:-empty}])"; exit 1 ;;
+	esac
 	;;
 pipe) # stderr's reader is gone: a log line must not end the session, and its exit must free the name
 	serve
