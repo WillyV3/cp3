@@ -85,3 +85,20 @@ func TestDeliverAcksInsideBusy(t *testing.T) {
 		t.Error("ack ran after busy was released: a reload could exec before it")
 	}
 }
+
+// A session named "first" that claims "second" gives "first" up: otherwise its
+// lease keeps everyone else off it for 12 hours and nothing heartbeats it.
+func TestClaimAgentNameReleasesThePreviousName(t *testing.T) {
+	s, _ := testServer(t, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s.heartbeating = true // no ticks: this is about the claim alone
+	s.handleCall(ctx, 1, claimParams("first"))
+	s.handleCall(ctx, 1, claimParams("second"))
+	if s.name() != "second" {
+		t.Fatalf("name is %q", s.name())
+	}
+	if _, err := s.c.Claim(ctx, peers.Peer{Agent: "first", Machine: "elsewhere", Session: "s-other"}); err != nil {
+		t.Errorf("another session cannot take the name this one left: %v", err)
+	}
+}

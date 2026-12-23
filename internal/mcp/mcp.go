@@ -506,19 +506,11 @@ func (s *server) tryReclaim(ctx context.Context) {
 		return // still held; try again next tick
 	}
 	old := cur
-	s.setName(want)
-	pushCtx, cancel := context.WithCancel(ctx)
-	s.setPushCancel(cancel) // stop draining inbox-<suffix>
-	go s.pushLoop(pushCtx, want)
+	s.switchTo(ctx, want, old)
 	was := fmt.Sprintf("you were temporarily %q", old)
 	if old == "" {
 		was = "you had been running unnamed"
-	} else {
-		dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
-		s.c.Deregister(dctx, old)
-		dcancel()
 	}
-	s.writeState()
 	if missed := spoolDrain(want); len(missed) > 0 {
 		go func(ms []peers.Message) {
 			s.busy.RLock()
@@ -530,6 +522,24 @@ func (s *server) tryReclaim(ctx context.Context) {
 	}
 	logf("reclaimed %q (was %q)", want, old)
 	s.notice(fmt.Sprintf("Identity repaired: you are now %q (the name freed up; %s). No action needed.", want, was))
+}
+
+// switchTo makes name, just claimed, this session's: its inbox replaces the
+// old one, and old is released so it neither sits leased to a session that no
+// longer heartbeats it nor reads as queued to its senders.
+func (s *server) switchTo(ctx context.Context, name, old string) {
+	s.setName(name)
+	pushCtx, cancel := context.WithCancel(ctx)
+	s.setPushCancel(cancel) // stop draining the old name's inbox
+	go s.pushLoop(pushCtx, name)
+	if old != "" && old != name {
+		dctx, dcancel := context.WithTimeout(ctx, 2*time.Second)
+		if err := s.c.Deregister(dctx, old); err != nil {
+			logf("release %q: %v", old, err)
+		}
+		dcancel()
+	}
+	s.writeState()
 }
 
 // peer is this session's record for a claim; why says what prompted it.
@@ -933,6 +943,7 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 			toolErr(s.t, id, "invalid agent name")
 			return
 		}
+		old := s.name()
 		p := s.peer("asked")
 		p.Agent = a.Name
 		if holder, err := s.c.Claim(ctx, p); err == peers.ErrNameTaken {
@@ -942,13 +953,9 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 			toolErr(s.t, id, "claim failed: %v", err)
 			return
 		}
-		s.setName(a.Name)
 		s.setWanted(a.Name)
-		pushCtx, cancel := context.WithCancel(ctx)
-		s.setPushCancel(cancel) // stop draining the old name's inbox
-		go s.pushLoop(pushCtx, a.Name)
+		s.switchTo(ctx, a.Name, old)
 		s.ensureHeartbeat(ctx) // start presence upkeep if none is running yet
-		s.writeState()
 		toolText(s.t, id, "Claimed agent name %q for this session.", a.Name)
 
 	default:
