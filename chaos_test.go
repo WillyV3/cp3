@@ -43,7 +43,7 @@ func TestChaosServerRestart(t *testing.T) {
 	// Create bob's durable inbox up front so it's persisted, then bob goes away.
 	bob1, _ := Connect(s1.ClientURL(), "", "")
 	bctx, bcancel := context.WithCancel(ctx)
-	go bob1.Subscribe(bctx, "bob", func(Message) {})
+	go bob1.Subscribe(bctx, "bob", func(_ Message, ack func()) { ack() })
 	time.Sleep(150 * time.Millisecond)
 	bcancel()
 	bob1.Close()
@@ -70,10 +70,11 @@ func TestChaosServerRestart(t *testing.T) {
 	defer rcancel()
 	var mu sync.Mutex
 	var got []Message
-	go bob2.Subscribe(rctx, "bob", func(m Message) {
+	go bob2.Subscribe(rctx, "bob", func(m Message, ack func()) {
 		mu.Lock()
 		got = append(got, m)
 		mu.Unlock()
+		ack()
 	})
 	waitFor(t, "message to survive restart", func() bool {
 		mu.Lock()

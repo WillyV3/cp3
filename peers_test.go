@@ -88,10 +88,11 @@ func TestMessageDelivery(t *testing.T) {
 
 	var mu sync.Mutex
 	var got []Message
-	go bob.Subscribe(ctx, "bob", func(m Message) {
+	go bob.Subscribe(ctx, "bob", func(m Message, ack func()) {
 		mu.Lock()
 		got = append(got, m)
 		mu.Unlock()
+		ack()
 	})
 	time.Sleep(100 * time.Millisecond) // let the consumer attach
 
@@ -124,10 +125,11 @@ func TestOfflineDrain(t *testing.T) {
 
 	var mu sync.Mutex
 	var got []Message
-	go bob.Subscribe(ctx, "bob", func(m Message) {
+	go bob.Subscribe(ctx, "bob", func(m Message, ack func()) {
 		mu.Lock()
 		got = append(got, m)
 		mu.Unlock()
+		ack()
 	})
 	waitFor(t, "queued message to drain", func() bool {
 		mu.Lock()
@@ -169,7 +171,7 @@ func TestConsumersList(t *testing.T) {
 
 	// bob subscribes (creates durable inbox-bob), then goes away.
 	bctx, bcancel := context.WithCancel(ctx)
-	go c.Subscribe(bctx, "bob", func(Message) {})
+	go c.Subscribe(bctx, "bob", func(_ Message, ack func()) { ack() })
 	time.Sleep(150 * time.Millisecond)
 	bcancel()
 	time.Sleep(50 * time.Millisecond)
@@ -269,7 +271,7 @@ func TestDeliveryStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	sctx, scancel := context.WithCancel(ctx)
-	go c.Subscribe(sctx, "bob", func(Message) {})
+	go c.Subscribe(sctx, "bob", func(_ Message, ack func()) { ack() })
 	waitFor(t, "bob's inbox to start pulling", func() bool {
 		st := c.deliveryStatus(ctx, "bob")
 		return st == DeliveredLive
@@ -452,7 +454,7 @@ func TestReplyLinkAndStatus(t *testing.T) {
 	var mu sync.Mutex
 	subCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	go c.Subscribe(subCtx, "asker", func(m Message) { mu.Lock(); got = m; mu.Unlock() })
+	go c.Subscribe(subCtx, "asker", func(m Message, ack func()) { mu.Lock(); got = m; mu.Unlock(); ack() })
 	r := Message{ID: NewID(), From: "answerer", To: "asker", Content: "yes, cursor-based", ReplyTo: q.ID}
 	if _, err := c.Send(ctx, r); err != nil {
 		t.Fatal(err)

@@ -650,13 +650,14 @@ func (s *server) notifyStartupCollision(name string) {
 // pushLoop subscribes the durable inbox and posts each message into the live
 // Claude session.
 func (s *server) pushLoop(ctx context.Context, name string) {
-	s.c.Subscribe(ctx, name, func(m peers.Message) {
+	s.c.Subscribe(ctx, name, func(m peers.Message, ack func()) {
 		s.busy.RLock()
 		defer s.busy.RUnlock()
 		// Durable FIRST: a message must survive this process dying before
 		// the post lands. The post's own success is the receipt that clears it.
 		spoolAppend(name, m)
 		s.notifyMessage(m, false)
+		ack()
 	})
 }
 

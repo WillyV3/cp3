@@ -1150,8 +1150,9 @@ func (c *Client) deliveryStatus(ctx context.Context, to string) DeliveryStatus {
 
 // Subscribe delivers messages addressed to agent via a DURABLE consumer, so
 // messages sent while offline drain on reconnect. Blocks until ctx is done;
-// h is called for each message (auto-acked).
-func (c *Client) Subscribe(ctx context.Context, agent string, h func(Message)) error {
+// h is called for each message with an ack func it calls once handling is
+// complete (poison messages are acked automatically).
+func (c *Client) Subscribe(ctx context.Context, agent string, h func(m Message, ack func())) error {
 	// Durable so messages sent while offline drain on reconnect; InactiveThreshold
 	// reaps the consumer if the agent name is abandoned for good — no leaked
 	// consumers piling up on the server (the ephemeral-session snag).
@@ -1170,8 +1171,7 @@ func (c *Client) Subscribe(ctx context.Context, agent string, h func(Message)) e
 			msg.Ack()
 			return
 		}
-		h(m)
-		msg.Ack()
+		h(m, func() { msg.Ack() })
 	})
 	if err != nil {
 		return fmt.Errorf("consume inbox: %w", err)

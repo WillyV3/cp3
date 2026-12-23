@@ -75,7 +75,8 @@ func RunWithClaim(ctx context.Context, c *peers.Client, p peers.Peer, onClaim fu
 	released := make(chan struct{})
 	go func() { defer close(released); heartbeat(subCtx, cancel, c, actual) }()
 	defer func() { cancel(nil); <-released }()
-	err = c.Subscribe(subCtx, actual.Agent, func(m peers.Message) {
+	err = c.Subscribe(subCtx, actual.Agent, func(m peers.Message, ack func()) {
+		defer ack()
 		if err := inject(actual.Agent, m); err != nil {
 			log.Printf("[bridge] inject from %s failed: %v", m.From, err)
 			return
