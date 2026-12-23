@@ -15,6 +15,9 @@
 #                 "claude plugin marketplace update pi-subagent && claude plugin update pi@pi-subagent"
 # Optional env:
 #   ROLL_TMUX     Extra tmux server flags (e.g. "-L rollscratch"); default empty.
+#                 Start a scratch server with -f /dev/null (tmux -L rollscratch -f /dev/null
+#                 new-session ...): a server that loads the owner's tmux.conf leaks a
+#                 tmux-autoreload bash + entr pair when it dies.
 #   ROLL_PLUGIN   Plugin name to display from `claude plugin list` in step 4
 #                 (default: parsed from ROLL_UPDATE, else pi@pi-subagent).
 #   ROLL_CP3      Path to cp3 binary (default: resolved from PATH).
