@@ -1,9 +1,11 @@
 package mcp
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	peers "github.com/WillyV3/cp3"
 )
@@ -28,8 +30,12 @@ func (s *server) pane() (title, state string) {
 	}
 	// One exec for all three — the session name is needed to spot echoes and
 	// is not otherwise known here.
-	out, err := exec.Command("tmux", "display-message", "-p", "-t", pane,
-		"#{session_name}\t#{pane_program_state}\t#{pane_title}").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "tmux", "display-message", "-p", "-t", pane,
+		"#{session_name}\t#{pane_program_state}\t#{pane_title}")
+	cmd.WaitDelay = time.Second
+	out, err := cmd.Output()
 	if err != nil {
 		return "", "" // tmux died, pane closed, server unreachable: all just "no title"
 	}

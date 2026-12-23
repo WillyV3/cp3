@@ -1,6 +1,11 @@
 package mcp
 
-import "testing"
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
 
 // Cases are the real pane titles from a 39-pane dump on the dev box — the
 // three that carry work, the six that only echo a name, and the shell prompts
@@ -56,5 +61,28 @@ func TestPaneStateIsOnePlainWord(t *testing.T) {
 		if got := paneState(raw); got != want {
 			t.Errorf("paneState(%q) = %q, want %q", raw, got, want)
 		}
+	}
+}
+
+func TestPaneTimesOutOnHungTmux(t *testing.T) {
+	dir := t.TempDir()
+	fake := func(name, script string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	fake("tmux", "sleep 60\n")
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("TMUX_PANE", "%1")
+	s := &server{me: "keeper"}
+	start := time.Now()
+	title, state := s.pane()
+	if d := time.Since(start); d > 5*time.Second {
+		t.Fatalf("pane() took %v on a hung tmux, want <= 5s", d)
+	}
+	if title != "" || state != "" {
+		t.Fatalf("pane() = (%q, %q), want empty on timeout", title, state)
 	}
 }

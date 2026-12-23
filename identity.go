@@ -1,11 +1,13 @@
 package peers
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // identityMarkerFile is the current, self-documenting marker name: it names
@@ -90,7 +92,11 @@ func SanitizeName(s string) string {
 // as two machines. LocalHostName is the name its owner set, and needs no sudo.
 func Machine() string {
 	if runtime.GOOS == "darwin" {
-		if b, err := exec.Command("scutil", "--get", "LocalHostName").Output(); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "scutil", "--get", "LocalHostName")
+		cmd.WaitDelay = time.Second
+		if b, err := cmd.Output(); err == nil {
 			if n := strings.TrimSpace(string(b)); n != "" {
 				return n
 			}
