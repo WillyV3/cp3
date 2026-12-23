@@ -1,0 +1,666 @@
+#!/usr/bin/env bash
+# peer-roll.sh [--dry-run] <peer-name>
+#
+# Rolls ONE named cp3 peer (a Claude Code session in a tmux pane) onto a newly
+# updated Claude plugin, keeping its conversation and cp3 name. Refuses if the
+# peer is busy, dirty, remote, non-claude, or has running helper processes.
+#
+# Why argument-building is replicated from cmd/cp3/restore.go instead of calling
+# `cp3 save` / `cp3 restore`: `cmdSave` and `cmdRestore` have no single-peer or
+# single-pane selector (restore only accepts `-n` and operates on every stopped
+# entry in saved-peers.json, and both hardcode bare `tmux` without socket flags).
+#
+# Required env:
+#   ROLL_UPDATE   Shell command to update the plugin (no default), e.g.:
+#                 "claude plugin marketplace update pi-subagent && claude plugin update pi@pi-subagent"
+# Optional env:
+#   ROLL_TMUX     Extra tmux server flags (e.g. "-L rollscratch"); default empty.
+#   ROLL_PLUGIN   Plugin name to display from `claude plugin list` in step 4
+#                 (default: parsed from ROLL_UPDATE, else pi@pi-subagent).
+#   ROLL_CP3      Path to cp3 binary (default: resolved from PATH).
+
+set -euo pipefail
+
+DRY_RUN=0
+PEER=""
+
+usage() {
+  cat <<'EOF'
+usage: peer-roll.sh [--dry-run] <peer-name>
+
+Required environment:
+  ROLL_UPDATE   Command to update the plugin (no default).
+Optional environment:
+  ROLL_TMUX     tmux server flags, e.g. "-L rollscratch" (default: default server).
+  ROLL_PLUGIN   Plugin id for step 4 `claude plugin list` check.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --dry-run|-n)
+      DRY_RUN=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    -*)
+      echo "peer-roll: unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [ -n "$PEER" ]; then
+        echo "peer-roll: unexpected extra argument: $1" >&2
+        usage >&2
+        exit 2
+      fi
+      PEER="$1"
+      shift
+      ;;
+  esac
+done
+
+if [ -z "$PEER" ]; then
+  usage >&2
+  exit 2
+fi
+
+CP3_CMD="${ROLL_CP3:-$(command -v cp3 || true)}"
+if [ -z "$CP3_CMD" ] || [ ! -x "$CP3_CMD" ]; then
+  echo "step 1 [preflight]: REFUSED — cp3 binary not found on PATH" >&2
+  exit 1
+fi
+for dep in jq tmux ps awk; do
+  if ! command -v "$dep" >/dev/null 2>&1; then
+    echo "step 1 [preflight]: REFUSED — required tool '$dep' not found on PATH" >&2
+    exit 1
+  fi
+done
+
+tmx() {
+  if [ -n "${ROLL_TMUX:-}" ]; then
+    local -a opts=()
+    read -r -a opts <<< "$ROLL_TMUX"
+    env -u TMUX -u TMUX_PANE tmux "${opts[@]}" "$@"
+  else
+    tmux "$@"
+  fi
+}
+
+die_step() {
+  local step=$1 tag=$2 msg=$3
+  printf 'step %s [%s]: %s\n' "$step" "$tag" "$msg" >&2
+  exit 1
+}
+
+# Walks up to 8 parent hops matching cmd/cp3/restore.go:descendsFrom.
+descends_from() {
+  local pid=$1 ancestor=$2
+  local hop=0 ppid
+  while [ "$hop" -lt 8 ]; do
+    if [ "$pid" -le 1 ] || [ "$ancestor" -le 1 ]; then
+      return 1
+    fi
+    if [ "$pid" -eq "$ancestor" ]; then
+      return 0
+    fi
+    ppid=$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d '[:space:]') || return 1
+    [ -n "$ppid" ] || return 1
+    pid=$ppid
+    hop=$((hop + 1))
+  done
+  return 1
+}
+
+# Resolves a session file's tmux field ("session:@W.%P") against this tmux server
+# and verifies the pane is an ancestor of pid (mirrors restore.go:tmuxPosition).
+# Sets: PANE_ID, PANE_SESS, PANE_WIN, PANE_IDX.
+resolve_tmux_pane() {
+  local pid=$1 field=$2
+  PANE_ID="" PANE_SESS="" PANE_WIN="" PANE_IDX=""
+  if [[ "$field" != *.* ]]; then
+    return 1
+  fi
+  local candidate="${field##*.}"
+  local out
+  out=$(tmx display-message -p -t "$candidate" '#{window_index}:#{pane_index}:#{pane_pid}:#{session_name}' 2>/dev/null) || return 1
+  local win rest pane ppid sess
+  win="${out%%:*}"; rest="${out#*:}"
+  pane="${rest%%:*}"; rest="${rest#*:}"
+  ppid="${rest%%:*}"; sess="${rest#*:}"
+  if [ -z "$win" ] || [ -z "$pane" ] || [ -z "$ppid" ] || [ -z "$sess" ]; then
+    return 1
+  fi
+  if ! descends_from "$pid" "$ppid"; then
+    return 1
+  fi
+  PANE_ID="$candidate"
+  PANE_SESS="$sess"
+  PANE_WIN="$win"
+  PANE_IDX="$pane"
+  return 0
+}
+
+# Finds the live interactive Claude session claiming $peer under ~/.claude/sessions
+# and ~/.local/share/cp3/by-claude-pid (mirrors restore.go:liveSessions + collectPeers).
+# If $exclude_pid is non-empty, skips that pid. If $require_pane is non-empty,
+# requires the session to live inside that pane id on this tmux server.
+# Sets: FOUND_PID, FOUND_CONV, FOUND_CWD, FOUND_TMUX, FOUND_MCP_PID.
+find_live_session() {
+  local target_peer=$1 exclude_pid=${2:-} require_pane=${3:-}
+  FOUND_PID="" FOUND_CONV="" FOUND_CWD="" FOUND_TMUX="" FOUND_MCP_PID=""
+  local sess_dir="$HOME/.claude/sessions"
+  local state_dir="$HOME/.local/share/cp3/by-claude-pid"
+  local -a matches=()
+  local f pid conv cwd kind tmux_field claimed mcp_pid state_file
+
+  shopt -s nullglob
+  for f in "$sess_dir"/*.json; do
+    IFS=$'\x1f' read -r pid conv cwd kind tmux_field < <(
+      jq -r '[(.pid // "" | tostring), (.sessionId // ""), (.cwd // ""), (.kind // ""), (.tmux // "")] | join("\u001f")' "$f" 2>/dev/null || true
+    )
+    [[ "$pid" =~ ^[0-9]+$ ]] || continue
+    [ -n "$exclude_pid" ] && [ "$pid" = "$exclude_pid" ] && continue
+    kill -0 "$pid" 2>/dev/null || continue
+    if [ -n "$kind" ] && [ "$kind" != "interactive" ]; then
+      continue
+    fi
+    state_file="$state_dir/$pid"
+    [ -f "$state_file" ] || continue
+    IFS=$'\x1f' read -r claimed mcp_pid < <(
+      jq -r '[(.claimed // ""), (.mcpPid // "" | tostring)] | join("\u001f")' "$state_file" 2>/dev/null || true
+    )
+    [ "$claimed" = "$target_peer" ] || continue
+    if [ -n "$require_pane" ]; then
+      if [ -n "$tmux_field" ]; then
+        resolve_tmux_pane "$pid" "$tmux_field" || continue
+        [ "$PANE_ID" = "$require_pane" ] || continue
+      else
+        local pane_pid
+        pane_pid=$(tmx display-message -p -t "$require_pane" '#{pane_pid}' 2>/dev/null || true)
+        [ -n "$pane_pid" ] && descends_from "$pid" "$pane_pid" || continue
+      fi
+    fi
+    matches+=("$pid")
+    FOUND_PID="$pid"
+    FOUND_CONV="$conv"
+    FOUND_CWD="$cwd"
+    FOUND_TMUX="$tmux_field"
+    FOUND_MCP_PID="$mcp_pid"
+  done
+  shopt -u nullglob
+
+  if [ "${#matches[@]}" -eq 0 ]; then
+    return 1
+  fi
+  if [ "${#matches[@]}" -gt 1 ]; then
+    FOUND_PID="${matches[*]}"
+    return 2
+  fi
+  return 0
+}
+
+# Reads argv[1..] of pid (mirrors restore.go:argvOf). Populates ARGV array.
+read_argv() {
+  local pid=$1
+  ARGV=()
+  if [ -r "/proc/$pid/cmdline" ]; then
+    local arg first=1
+    while IFS= read -r -d '' arg || [ -n "$arg" ]; do
+      if [ "$first" -eq 1 ]; then
+        first=0
+        continue
+      fi
+      ARGV+=("$arg")
+    done < "/proc/$pid/cmdline"
+  else
+    local line
+    line=$(ps -ww -o args= -p "$pid" 2>/dev/null) || return 1
+    local -a parts=()
+    read -r -a parts <<< "$line"
+    if [ "${#parts[@]}" -gt 1 ]; then
+      ARGV=("${parts[@]:1}")
+    fi
+  fi
+}
+
+is_bool_flag() {
+  case "$1" in
+    --dangerously-skip-permissions|--chrome|--no-chrome|--verbose|--ide) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# Exact port of cmd/cp3/restore.go:resumeFlags. Populates RESUME_FLAGS array.
+filter_resume_flags() {
+  RESUME_FLAGS=()
+  local prev="" i=0 a next
+  while [ "$i" -lt "${#ARGV[@]}" ]; do
+    a="${ARGV[$i]}"
+    if [ "$a" = "--resume" ] || [ "$a" = "-r" ]; then
+      if [ $((i + 1)) -lt "${#ARGV[@]}" ]; then
+        next="${ARGV[$((i + 1))]}"
+        if [[ "$next" != -* ]]; then
+          i=$((i + 1))
+        fi
+      fi
+      prev=""
+    elif [ "$a" = "--continue" ] || [ "$a" = "-c" ] || [[ "$a" == --resume=* ]]; then
+      prev=""
+    elif [[ "$a" == -* ]]; then
+      RESUME_FLAGS+=("$a")
+      prev="$a"
+      if [[ "$a" == *=* ]] || is_bool_flag "$a"; then
+        prev=""
+      fi
+    elif [ -n "$prev" ]; then
+      RESUME_FLAGS+=("$a")
+      prev=""
+    else
+      break
+    fi
+    i=$((i + 1))
+  done
+}
+
+# Collects configured MCP server command signatures (command + first arg) from
+# ~/.claude.json and <cwd>/.mcp.json so custom MCP servers are recognized.
+configured_mcp_sigs() {
+  local cwd=$1
+  {
+    if [ -f "$HOME/.claude.json" ]; then
+      jq -r --arg cwd "$cwd" '
+        ((.mcpServers // {}) + (.projects[$cwd].mcpServers // {}))
+        | to_entries[] | .value
+        | select(.command != null)
+        | [ .command, ((.args // [])[0] // "") ] | join(" ")
+      ' "$HOME/.claude.json" 2>/dev/null || true
+    fi
+    if [ -f "$cwd/.mcp.json" ]; then
+      jq -r '
+        (.mcpServers // {})
+        | to_entries[] | .value
+        | select(.command != null)
+        | [ .command, ((.args // [])[0] // "") ] | join(" ")
+      ' "$cwd/.mcp.json" 2>/dev/null || true
+    fi
+  } | sed '/^[[:space:]]*$/d' | sort -u
+}
+
+# Prints unexpected (non-MCP, non-zombie) descendant processes of claude_pid.
+find_running_helpers() {
+  local root_pid=$1 cwd=$2
+  local mcp_sigs
+  mcp_sigs=$(configured_mcp_sigs "$cwd")
+  ps -eo pid=,ppid=,stat=,args= | awk -v root="$root_pid" -v sigs="$mcp_sigs" '
+    BEGIN {
+      nsigs = split(sigs, sig_arr, "\n")
+    }
+    function trim(s) {
+      sub(/^[ \t]+/, "", s)
+      sub(/[ \t]+$/, "", s)
+      return s
+    }
+    function is_mcp(cmd,    lc, i, s, tok, base) {
+      lc = tolower(cmd)
+      # cp3 mcp
+      if (lc ~ /(^|[ \/])cp3[ \t]+mcp([ \t]|$)/) return 1
+      # binary basename contains mcp (e.g. chrome-devtools-mcp, gcloud-mcp, mcp-server-*)
+      split(cmd, toks, /[ \t]+/)
+      tok = toks[1]
+      sub(/^.*\//, "", tok)
+      base = tolower(tok)
+      if (base ~ /(^|[-_])mcp($|[-_])/) return 1
+      # node/npm/npx/uv/uvx/python/bun/deno running an MCP server
+      if (lc ~ /(^|[ \/])(npm[ \t]+exec|npx|node|nodejs|uv|uvx|python[0-9.]*|bun|deno)[ \t]+.*(^|[^a-z0-9])(mcp|modelcontextprotocol)([^a-z0-9]|$)/) return 1
+      # configured MCP server signatures from ~/.claude.json or .mcp.json
+      for (i = 1; i <= nsigs; i++) {
+        s = trim(sig_arr[i])
+        if (s != "" && index(cmd, s) > 0) return 1
+      }
+      return 0
+    }
+    {
+      pid = $1 + 0
+      ppid = $2 + 0
+      stat = $3
+      $1 = $2 = $3 = ""
+      cmd = trim($0)
+      p_stat[pid] = stat
+      p_cmd[pid] = cmd
+      children[ppid] = children[ppid] " " pid
+    }
+    END {
+      q[1] = root
+      head = 1; tail = 1
+      while (head <= tail) {
+        cur = q[head++]
+        n = split(children[cur], ch, " ")
+        for (i = 1; i <= n; i++) {
+          c = ch[i] + 0
+          if (c <= 0) continue
+          # Ignore zombies (e.g. [omarchy-agent-a] <defunct>)
+          if (substr(p_stat[c], 1, 1) == "Z") continue
+          # Known MCP server: allow it and prune its internal child subtree
+          if (is_mcp(p_cmd[c])) continue
+          short_cmd = p_cmd[c]
+          if (length(short_cmd) > 120) short_cmd = substr(short_cmd, 1, 117) "..."
+          printf "pid=%d %s\n", c, short_cmd
+          q[++tail] = c
+        }
+      }
+    }
+  '
+}
+
+# Reads an env var from /proc/<pid>/environ if not already set in our env.
+proc_env_val() {
+  local pid=$1 key=$2
+  [ -r "/proc/$pid/environ" ] || return 1
+  local entry
+  while IFS= read -r -d '' entry; do
+    if [[ "$entry" == "${key}="* ]]; then
+      printf '%s' "${entry#*=}"
+      return 0
+    fi
+  done < "/proc/$pid/environ"
+  return 1
+}
+
+# Extracts the updated plugin spec (e.g. pi@pi-subagent) from ROLL_PLUGIN or ROLL_UPDATE.
+resolve_plugin_name() {
+  if [ -n "${ROLL_PLUGIN:-}" ]; then
+    printf '%s' "$ROLL_PLUGIN"
+    return 0
+  fi
+  local spec=""
+  spec=$(printf '%s\n' "${ROLL_UPDATE:-}" | grep -oE '[A-Za-z0-9._-]+@[A-Za-z0-9._-]+' | tail -n 1 || true)
+  if [ -n "$spec" ]; then
+    printf '%s' "$spec"
+  else
+    printf '%s' "pi@pi-subagent"
+  fi
+}
+
+# Formats the `claude plugin list` block for one plugin onto a single line.
+plugin_list_line() {
+  local spec=$1
+  if ! command -v claude >/dev/null 2>&1; then
+    printf '%s (claude not on PATH)' "$spec"
+    return 0
+  fi
+  local out
+  out=$(claude plugin list 2>/dev/null || true)
+  local line
+  line=$(printf '%s\n' "$out" | awk -v target="$spec" '
+    $0 ~ ("❯[ \t]+" target "([ \t]*$)") {
+      found = 1
+      buf = target
+      next
+    }
+    found {
+      if ($0 ~ /^[ \t]*$/ || $0 ~ /❯/) exit
+      gsub(/^[ \t]+|[ \t]+$/, "", $0)
+      buf = buf " | " $0
+    }
+    END {
+      if (found) print buf
+    }
+  ')
+  if [ -n "$line" ]; then
+    printf '%s' "$line"
+  else
+    printf '%s (not found in claude plugin list)' "$spec"
+  fi
+}
+
+# ============================================================================
+# STEP 1: PREFLIGHT
+# ============================================================================
+
+THIS_MACHINE=$("$CP3_CMD" whoami --json 2>/dev/null | jq -r '.machine // empty' || true)
+if [ -z "$THIS_MACHINE" ]; then
+  THIS_MACHINE=$(hostname)
+fi
+
+PEERS_JSON=$("$CP3_CMD" peers --json 2>&1) || die_step 1 preflight "REFUSED — cp3 peers --json failed: $PEERS_JSON"
+PEER_ROW=$(jq -c --arg n "$PEER" 'map(select(.name == $n)) | .[0] // empty' <<< "$PEERS_JSON" 2>/dev/null || true)
+[ -n "$PEER_ROW" ] || die_step 1 preflight "REFUSED — peer '$PEER' is not on the cp3 roster"
+
+IFS=$'\x1f' read -r PEER_UP PEER_MACHINE PEER_RUNTIME PEER_STATE PEER_CWD < <(
+  jq -r '[(.up | tostring), (.machine // ""), (.runtime // ""), (.state // ""), (.cwd // "")] | join("\u001f")' <<< "$PEER_ROW"
+)
+
+[ "$PEER_UP" = "true" ] || die_step 1 preflight "REFUSED — peer '$PEER' is not up"
+[ "$PEER_MACHINE" = "$THIS_MACHINE" ] || die_step 1 preflight "REFUSED — peer '$PEER' is on '$PEER_MACHINE', not this machine ('$THIS_MACHINE')"
+[ "$PEER_RUNTIME" = "claude" ] || die_step 1 preflight "REFUSED — peer '$PEER' runtime is '${PEER_RUNTIME:-none}', expected 'claude'"
+[ "$PEER_STATE" != "working" ] || die_step 1 preflight "REFUSED — peer '$PEER' cp3 state is 'working'"
+
+rc=0
+find_live_session "$PEER" "" "" || rc=$?
+if [ "$rc" -eq 1 ]; then
+  die_step 1 preflight "REFUSED — no live interactive Claude session file claiming '$PEER' under $HOME/.claude/sessions"
+elif [ "$rc" -eq 2 ]; then
+  die_step 1 preflight "REFUSED — multiple live Claude sessions claim '$PEER' (pids: $FOUND_PID)"
+fi
+
+OLD_PID="$FOUND_PID"
+CONV_ID="$FOUND_CONV"
+CLAUDE_CWD="${FOUND_CWD:-$PEER_CWD}"
+CLAUDE_TMUX="$FOUND_TMUX"
+OLD_MCP_PID="$FOUND_MCP_PID"
+
+[ -n "$CONV_ID" ] || die_step 1 preflight "REFUSED — Claude session pid $OLD_PID has no conversation id"
+[ -d "$CLAUDE_CWD" ] || die_step 1 preflight "REFUSED — cwd '$CLAUDE_CWD' does not exist"
+[ -n "$CLAUDE_TMUX" ] || die_step 1 preflight "REFUSED — Claude session pid $OLD_PID has no tmux pane recorded"
+
+resolve_tmux_pane "$OLD_PID" "$CLAUDE_TMUX" || \
+  die_step 1 preflight "REFUSED — pane from '$CLAUDE_TMUX' does not hold pid $OLD_PID on tmux server (${ROLL_TMUX:-default})"
+PANE_LOC="${PANE_SESS}:${PANE_WIN}.${PANE_IDX}"
+
+# Check visible pane bottom lines for Claude busy indicators.
+PANE_CAPTURE=$(tmx capture-pane -t "$PANE_ID" -p 2>/dev/null) || \
+  die_step 1 preflight "REFUSED — failed to capture tmux pane $PANE_ID ($PANE_LOC)"
+PANE_TAIL=$(printf '%s\n' "$PANE_CAPTURE" | awk '
+  NF { lines[++n] = $0 }
+  END {
+    start = (n > 12 ? n - 11 : 1)
+    for (i = start; i <= n; i++) print lines[i]
+  }
+')
+BUSY_MATCH=$(printf '%s\n' "$PANE_TAIL" | grep -iE 'esc to interrupt|ctrl[+-]c to interrupt|compacting conversation|thinking\.\.\.|thinking…|running…|running\.\.\.|waiting for .* to finish' | head -n 1 || true)
+if [ -n "$BUSY_MATCH" ]; then
+  BUSY_TRIM=$(printf '%s' "$BUSY_MATCH" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  die_step 1 preflight "REFUSED — pane $PANE_LOC shows busy marker: $BUSY_TRIM"
+fi
+
+# Check git working tree if cwd is inside a git repo.
+if git -C "$CLAUDE_CWD" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  GIT_DIRTY=$(git -C "$CLAUDE_CWD" status --porcelain 2>/dev/null || true)
+  if [ -n "$GIT_DIRTY" ]; then
+    DIRTY_COUNT=$(printf '%s\n' "$GIT_DIRTY" | wc -l | tr -d '[:space:]')
+    DIRTY_SAMPLE=$(printf '%s\n' "$GIT_DIRTY" | head -n 3 | paste -sd '; ' -)
+    die_step 1 preflight "REFUSED — git working tree in '$CLAUDE_CWD' is dirty ($DIRTY_COUNT change(s): $DIRTY_SAMPLE)"
+  fi
+fi
+
+# Check descendant processes of the Claude pid: refuse any non-MCP helpers.
+HELPERS=$(find_running_helpers "$OLD_PID" "$CLAUDE_CWD")
+if [ -n "$HELPERS" ]; then
+  HELPERS_ONE_LINE=$(printf '%s\n' "$HELPERS" | paste -sd '; ' -)
+  die_step 1 preflight "REFUSED — running helper process(es) under pid $OLD_PID: $HELPERS_ONE_LINE"
+fi
+
+# Capture argv and compute resume flags (mirrors restore.go:resumeFlags) before stopping.
+read_argv "$OLD_PID" || die_step 1 preflight "REFUSED — could not read argv of pid $OLD_PID"
+filter_resume_flags
+
+# Verify transcript exists so --resume <conv_id> resumes the exact conversation.
+shopt -s nullglob
+TRANSCRIPTS=("$HOME/.claude/projects"/*/"${CONV_ID}.jsonl")
+shopt -u nullglob
+if [ "${#TRANSCRIPTS[@]}" -eq 0 ]; then
+  die_step 1 preflight "REFUSED — no transcript file found for conversation '$CONV_ID' under $HOME/.claude/projects/*/"
+fi
+
+# Collect broker env overrides to preserve across tmux respawn-pane.
+ENV_FLAGS=()
+for ev in NATS_URL NATS_TOKEN NATS_TOKEN_FILE NATS_CREDS; do
+  val="${!ev:-}"
+  if [ -z "$val" ]; then
+    val=$(proc_env_val "$OLD_PID" "$ev" || true)
+  fi
+  if [ -n "$val" ]; then
+    ENV_FLAGS+=(-e "${ev}=${val}")
+  fi
+done
+
+RUN_ARGS=("run" "--as" "$PEER" "--resume" "$CONV_ID")
+if [ "${#RESUME_FLAGS[@]}" -gt 0 ]; then
+  RUN_ARGS+=("${RESUME_FLAGS[@]}")
+fi
+PLUGIN_SPEC=$(resolve_plugin_name)
+
+printf 'step 1 [preflight]: ok — %s (pid=%s, pane=%s [%s], conv=%s, cwd=%s)\n' \
+  "$PEER" "$OLD_PID" "$PANE_LOC" "$PANE_ID" "${CONV_ID:0:8}" "$CLAUDE_CWD"
+
+# ============================================================================
+# STEP 2: UPDATE
+# ============================================================================
+
+if [ -z "${ROLL_UPDATE:-}" ]; then
+  die_step 2 update "FAILED — ROLL_UPDATE env var is required (no default)"
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+  printf 'step 2 [dry-run]: would run ROLL_UPDATE: %s\n' "$ROLL_UPDATE"
+  printf 'step 3 [dry-run]: would stop pid %s and relaunch in pane %s (%s): %s %s\n' \
+    "$OLD_PID" "$PANE_LOC" "$PANE_ID" "$CP3_CMD" "${RUN_ARGS[*]}"
+  printf 'step 4 [dry-run]: would wait for %s (--timeout 60s), verify pid != %s, conv == %s, and check plugin %s\n' \
+    "$PEER" "$OLD_PID" "$CONV_ID" "$PLUGIN_SPEC"
+  exit 0
+fi
+
+UPDATE_LOG=$(mktemp /tmp/peer-roll-update.XXXXXX)
+trap 'rm -f "$UPDATE_LOG"' EXIT
+if ! bash -c "$ROLL_UPDATE" >"$UPDATE_LOG" 2>&1; then
+  UPDATE_ERR=$(tail -n 10 "$UPDATE_LOG" | paste -sd ' | ' -)
+  die_step 2 update "FAILED — ROLL_UPDATE exited non-zero: ${UPDATE_ERR:-no output}"
+fi
+printf 'step 2 [update]: ok — ran ROLL_UPDATE (%s)\n' "$ROLL_UPDATE"
+
+# ============================================================================
+# STEP 3: RESTART ON THE SAME CONVERSATION
+# ============================================================================
+
+# End the old Claude process cleanly so it flushes state and cp3 mcp deregisters.
+kill -TERM "$OLD_PID" 2>/dev/null || true
+dead=0
+for _ in $(seq 1 75); do
+  if ! kill -0 "$OLD_PID" 2>/dev/null; then
+    dead=1
+    break
+  fi
+  sleep 0.2
+done
+if [ "$dead" -ne 1 ]; then
+  # Give a polite Ctrl-C in the pane as a second nudge if SIGTERM was caught.
+  tmx send-keys -t "$PANE_ID" C-c 2>/dev/null || true
+  sleep 0.5
+  kill -TERM "$OLD_PID" 2>/dev/null || true
+  for _ in $(seq 1 25); do
+    if ! kill -0 "$OLD_PID" 2>/dev/null; then
+      dead=1
+      break
+    fi
+    sleep 0.2
+  done
+fi
+[ "$dead" -eq 1 ] || die_step 3 restart "FAILED — old claude pid $OLD_PID did not exit cleanly"
+
+# Wait briefly for old cp3 mcp to exit and deregister so step 4 won't see stale presence.
+if [[ "${OLD_MCP_PID:-}" =~ ^[0-9]+$ ]]; then
+  for _ in $(seq 1 25); do
+    kill -0 "$OLD_MCP_PID" 2>/dev/null || break
+    sleep 0.2
+  done
+fi
+for _ in $(seq 1 25); do
+  still_up=$("$CP3_CMD" peers --json 2>/dev/null | jq -r --arg n "$PEER" 'map(select(.name == $n and .up == true)) | length' 2>/dev/null || echo 1)
+  [ "$still_up" = "0" ] && break
+  sleep 0.2
+done
+
+# Relaunch in the exact same pane (mirrors restore.go:launchArgv).
+SH_BIN="${SHELL:-/bin/sh}"
+SH_BASE=$(basename "$SH_BIN")
+if [ "$SH_BASE" = "bash" ] || [ "$SH_BASE" = "zsh" ]; then
+  tmx respawn-pane -k -t "$PANE_ID" -c "$CLAUDE_CWD" "${ENV_FLAGS[@]}" \
+    "$SH_BIN" -ic '"$0" "$@"; exec "$SHELL" -i' \
+    "$CP3_CMD" "${RUN_ARGS[@]}" || \
+    die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC)"
+else
+  tmx respawn-pane -k -t "$PANE_ID" -c "$CLAUDE_CWD" "${ENV_FLAGS[@]}" \
+    /bin/sh -c '"$0" "$@"; exec "${SHELL:-/bin/sh}"' \
+    "$CP3_CMD" "${RUN_ARGS[@]}" || \
+    die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC)"
+fi
+
+# Auto-answer the dev-channels (or folder-trust) prompt like spawn-peer.
+PROMPT_ANSWERED=0
+for _ in $(seq 1 40); do
+  if tmx capture-pane -t "$PANE_ID" -p 2>/dev/null | grep -qiE 'local development|development channel|trust the files'; then
+    tmx send-keys -t "$PANE_ID" 1 Enter
+    sleep 0.3
+    tmx send-keys -t "$PANE_ID" Enter
+    PROMPT_ANSWERED=1
+    break
+  fi
+  if find_live_session "$PEER" "$OLD_PID" "$PANE_ID" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+printf 'step 3 [restart]: ok — stopped pid %s and relaunched %s in %s (--resume %s%s%s)\n' \
+  "$OLD_PID" "$PEER" "$PANE_LOC" "${CONV_ID:0:8}" \
+  "${RESUME_FLAGS[*]:+ ${RESUME_FLAGS[*]}}" \
+  "$([ "$PROMPT_ANSWERED" -eq 1 ] && echo ', answered prompt' || true)"
+
+# ============================================================================
+# STEP 4: CONFIRM
+# ============================================================================
+
+"$CP3_CMD" peers --wait "$PEER" --timeout 60s >/dev/null 2>&1 || \
+  die_step 4 confirm "FAILED — peer '$PEER' did not register within 60s (check pane $PANE_LOC)"
+
+# Wait for the new live session in the same pane with pid != OLD_PID.
+NEW_PID=""
+NEW_CONV=""
+deadline=$(( $(date +%s) + 60 ))
+while [ "$(date +%s)" -le "$deadline" ]; do
+  if find_live_session "$PEER" "$OLD_PID" "$PANE_ID" 2>/dev/null; then
+    NEW_PID="$FOUND_PID"
+    NEW_CONV="$FOUND_CONV"
+    break
+  fi
+  sleep 0.5
+done
+
+[ -n "$NEW_PID" ] || die_step 4 confirm "FAILED — no new Claude session claiming '$PEER' found in pane $PANE_LOC within 60s"
+[ "$NEW_PID" != "$OLD_PID" ] || die_step 4 confirm "FAILED — new pid ($NEW_PID) equals old pid ($OLD_PID)"
+[ "$NEW_CONV" = "$CONV_ID" ] || die_step 4 confirm "FAILED — resumed conversation '$NEW_CONV' does not match old '$CONV_ID'"
+
+NEW_ROW=$("$CP3_CMD" peers --json 2>/dev/null | jq -c --arg n "$PEER" 'map(select(.name == $n)) | .[0] // empty')
+[ -n "$NEW_ROW" ] || die_step 4 confirm "FAILED — peer '$PEER' disappeared from cp3 peers --json"
+IFS=$'\x1f' read -r NEW_NAME NEW_VERSION < <(
+  jq -r '[(.name // ""), (.version // "-")] | join("\u001f")' <<< "$NEW_ROW"
+)
+
+PLUGIN_LINE=$(plugin_list_line "$PLUGIN_SPEC")
+
+printf 'step 4 [confirm]: ok — name=%s version=%s pid=%s->%s conv=%s plugin="%s"\n' \
+  "$NEW_NAME" "$NEW_VERSION" "$OLD_PID" "$NEW_PID" "$NEW_CONV" "$PLUGIN_LINE"
