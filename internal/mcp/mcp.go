@@ -213,7 +213,7 @@ type server struct {
 	// time since procStart (monotonic, so a clock step cannot stretch it). On a laptop wake both fire within seconds of each other;
 	// the second one skips, so one wake is one register on the log.
 	asserted atomic.Int64
-	claimMu  sync.Mutex // one re-claim at a time, so the second sees the first
+	claimMu  sync.Mutex // one claim at a time (reassert, tryReclaim, claim_agent_name), so the second sees the first
 
 	mu     sync.Mutex
 	unread []peers.Message // received but not posted; check_messages hands them over
@@ -495,18 +495,24 @@ func (s *server) ensureHeartbeat(ctx context.Context) {
 // and tell the session. Claim is only-if-free + CAS heartbeats, so there is
 // no fight risk — just a quiet upgrade.
 func (s *server) tryReclaim(ctx context.Context) {
+	// claimMu spans the claim and the switch: a claim_agent_name landing in
+	// between would otherwise be overwritten, leaving the name it took
+	// unconsumed and this one leased with nothing heartbeating it.
+	s.claimMu.Lock()
 	want := s.wanted()
-	cur := s.name()
-	if want == "" || cur == want {
+	old := s.name()
+	if want == "" || old == want {
+		s.claimMu.Unlock()
 		return
 	}
 	p := s.peer("reclaim")
 	p.Agent = want
 	if _, err := s.c.Claim(ctx, p); err != nil {
+		s.claimMu.Unlock()
 		return // still held; try again next tick
 	}
-	old := cur
 	s.switchTo(ctx, want, old)
+	s.claimMu.Unlock()
 	was := fmt.Sprintf("you were temporarily %q", old)
 	if old == "" {
 		was = "you had been running unnamed"
@@ -943,18 +949,23 @@ func (s *server) handleCall(ctx context.Context, id any, params json.RawMessage)
 			toolErr(s.t, id, "invalid agent name")
 			return
 		}
+		s.claimMu.Lock() // one claim-and-switch at a time; see tryReclaim
 		old := s.name()
 		p := s.peer("asked")
 		p.Agent = a.Name
-		if holder, err := s.c.Claim(ctx, p); err == peers.ErrNameTaken {
+		holder, err := s.c.Claim(ctx, p)
+		if err == nil {
+			s.setWanted(a.Name)
+			s.switchTo(ctx, a.Name, old)
+		}
+		s.claimMu.Unlock()
+		if err == peers.ErrNameTaken {
 			toolErr(s.t, id, "name %q already held by session %s on %s", a.Name, holder.Session, holder.Machine)
 			return
 		} else if err != nil {
 			toolErr(s.t, id, "claim failed: %v", err)
 			return
 		}
-		s.setWanted(a.Name)
-		s.switchTo(ctx, a.Name, old)
 		s.ensureHeartbeat(ctx) // start presence upkeep if none is running yet
 		toolText(s.t, id, "Claimed agent name %q for this session.", a.Name)
 

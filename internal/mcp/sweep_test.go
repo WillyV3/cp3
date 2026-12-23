@@ -3,8 +3,10 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -100,5 +102,49 @@ func TestClaimAgentNameReleasesThePreviousName(t *testing.T) {
 	}
 	if _, err := s.c.Claim(ctx, peers.Peer{Agent: "first", Machine: "elsewhere", Session: "s-other"}); err != nil {
 		t.Errorf("another session cannot take the name this one left: %v", err)
+	}
+}
+
+// A claim_agent_name that lands while tryReclaim is mid round trip: the session
+// ends on the name the tool said it claimed, and holds no other.
+func TestClaimDuringReclaimEndsOnTheClaimedName(t *testing.T) {
+	s, _ := testServer(t, "")
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	s.heartbeating = true // the test drives tryReclaim itself
+	s.post = func(string) error { return nil }
+	for i := range 20 {
+		tmp, want, asked := fmt.Sprintf("tmp-%d", i), fmt.Sprintf("want-%d", i), fmt.Sprintf("asked-%d", i)
+		p := s.peer("start")
+		p.Agent = tmp
+		if _, err := s.c.Claim(ctx, p); err != nil {
+			t.Fatal(err)
+		}
+		s.setName(tmp)
+		s.setWanted(want) // free, so tryReclaim takes it
+		var wg sync.WaitGroup
+		wg.Go(func() { s.tryReclaim(ctx) })
+		wg.Go(func() { s.handleCall(ctx, 1, claimParams(asked)) })
+		wg.Wait()
+
+		if s.name() != asked || s.wanted() != asked {
+			t.Fatalf("run %d: name %q, wanted %q; the tool said it claimed %q", i, s.name(), s.wanted(), asked)
+		}
+		list, err := s.c.Peers(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var held []string
+		for _, p := range list {
+			if p.Session == s.session {
+				held = append(held, p.Agent)
+			}
+		}
+		if len(held) != 1 || held[0] != asked {
+			t.Fatalf("run %d: this session holds %v, want only %q", i, held, asked)
+		}
+		if err := s.c.Deregister(ctx, asked); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
