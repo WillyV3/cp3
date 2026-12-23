@@ -174,8 +174,15 @@ func pollableStdin() *os.File {
 	if err := syscall.SetNonblock(0, true); err != nil {
 		return nil
 	}
-	f := os.NewFile(0, "stdin")
+	fd, err := syscall.Dup(0)
+	if err != nil {
+		syscall.SetNonblock(0, false)
+		return nil
+	}
+	syscall.CloseOnExec(fd)
+	f := os.NewFile(uintptr(fd), "stdin")
 	if err := f.SetReadDeadline(time.Time{}); err != nil {
+		f.Close()
 		syscall.SetNonblock(0, false)
 		return nil
 	}

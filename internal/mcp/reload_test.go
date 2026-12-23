@@ -2,8 +2,11 @@ package mcp
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -152,5 +155,34 @@ func TestProbe(t *testing.T) {
 	_, _ = probe(leaker)
 	if d := time.Since(start); d > 5*time.Second {
 		t.Fatalf("leaker: probe took %v, want <= 5s", d)
+	}
+}
+
+func TestPollableStdinFailureDoesNotCloseFD0(t *testing.T) {
+	if os.Getenv("WANT_CHILD") != "" {
+		if f := pollableStdin(); f != nil {
+			f.Close()
+			t.Fatal("pollableStdin() unexpectedly succeeded on a regular file")
+		}
+		runtime.GC()
+		time.Sleep(50 * time.Millisecond)
+		runtime.GC()
+		time.Sleep(50 * time.Millisecond)
+		var st syscall.Stat_t
+		if err := syscall.Fstat(0, &st); err != nil {
+			t.Fatalf("fd 0 was closed after pollableStdin failed: %v", err)
+		}
+		return
+	}
+	f, err := os.CreateTemp(t.TempDir(), "stdin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestPollableStdinFailureDoesNotCloseFD0$")
+	cmd.Env = append(os.Environ(), "WANT_CHILD=1")
+	cmd.Stdin = f
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child failed: %v\n%s", err, out)
 	}
 }
