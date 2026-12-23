@@ -412,19 +412,7 @@ func Run() {
 
 	// Laptop wake / server bounce: re-assert presence the moment the
 	// connection returns.
-	c.OnReconnect(func() {
-		if n := s.name(); n != "" {
-			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-			defer rcancel()
-			skipped, err := s.reassert(rctx, "reconnect")
-			if errors.Is(err, peers.ErrNameTaken) {
-				s.nameLost(err)
-			} else if err == nil && !skipped {
-				s.writeState()
-				logf("reconnected, presence re-asserted for %q", n)
-			}
-		}
-	})
+	c.OnReconnect(func() { s.reconnected(ctx) })
 
 	// Names release the moment the session ends — the TTL is only the crash
 	// backstop. Claude closing the MCP channel lands on the stdin-EOF path;
@@ -613,6 +601,24 @@ func (s *server) reassert(ctx context.Context, why string) (skipped bool, err er
 	return false, nil
 }
 
+// reconnected claims the name again the moment the connection returns, and
+// stops consuming at once if another session took it meanwhile.
+func (s *server) reconnected(ctx context.Context) {
+	n := s.name()
+	if n == "" {
+		return
+	}
+	rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer rcancel()
+	skipped, err := s.reassert(rctx, "reconnect")
+	if errors.Is(err, peers.ErrNameTaken) {
+		s.nameLost(err)
+	} else if err == nil && !skipped {
+		s.writeState()
+		logf("reconnected, presence re-asserted for %q", n)
+	}
+}
+
 func (s *server) markAsserted() { s.asserted.Store(int64(time.Since(procStart))) }
 
 func (s *server) justAsserted() bool {
@@ -650,15 +656,19 @@ func (s *server) notifyStartupCollision(name string) {
 // pushLoop subscribes the durable inbox and posts each message into the live
 // Claude session.
 func (s *server) pushLoop(ctx context.Context, name string) {
-	s.c.Subscribe(ctx, name, func(m peers.Message, ack func()) {
-		s.busy.RLock()
-		defer s.busy.RUnlock()
-		// Durable FIRST: a message must survive this process dying before
-		// the post lands. The post's own success is the receipt that clears it.
-		spoolAppend(name, m)
-		s.notifyMessage(m, false)
-		ack()
-	})
+	s.c.Subscribe(ctx, name, func(m peers.Message, ack func()) { s.deliver(name, m, ack) })
+}
+
+// deliver handles one inbox message. The ack is inside busy: a reload that
+// exec'd between the post and the ack would see the message again.
+func (s *server) deliver(name string, m peers.Message, ack func()) {
+	s.busy.RLock()
+	defer s.busy.RUnlock()
+	// Durable FIRST: a message must survive this process dying before
+	// the post lands. The post's own success is the receipt that clears it.
+	spoolAppend(name, m)
+	s.notifyMessage(m, false)
+	ack()
 }
 
 // notice tells the session something about its own cp3 state.
