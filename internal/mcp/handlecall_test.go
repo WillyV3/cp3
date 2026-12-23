@@ -180,7 +180,7 @@ func TestSpoolClearsOnlyOnASuccessfulPost(t *testing.T) {
 
 	m1 := peers.Message{ID: "m1", From: "sender", Content: "first"}
 	spoolAppend("reader", m1)
-	s.notifyMessage(m1, false)
+	s.notifyMessage("reader", m1, false)
 	if len(posted) != 1 || !strings.Contains(posted[0], "first") || !strings.Contains(posted[0], "send_message") {
 		t.Errorf("posted %q", posted)
 	}
@@ -191,12 +191,29 @@ func TestSpoolClearsOnlyOnASuccessfulPost(t *testing.T) {
 	s.post = func(string) error { return errors.New("socket gone") }
 	m2 := peers.Message{ID: "m2", From: "sender", Content: "second"}
 	spoolAppend("reader", m2)
-	s.notifyMessage(m2, false)
+	s.notifyMessage("reader", m2, false)
 	if got := spoolPeek(t, "reader"); len(got) != 1 || got[0].ID != "m2" {
 		t.Errorf("unposted message must survive for replay, got %+v", got)
 	}
 	if len(s.unread) != 1 || s.unread[0].ID != "m2" {
 		t.Errorf("unposted message must wait for check_messages, unread=%+v", s.unread)
+	}
+}
+
+// deliver spools under the subscription's name; if the session switches names
+// before notifyMessage clears the spool, the entry must be removed from the
+// original name's spool rather than left behind to replay on a later start.
+func TestDeliverClearsOriginalSpoolAfterNameSwitch(t *testing.T) {
+	s, _ := testServer(t, "original")
+	s.post = func(string) error { return nil }
+
+	m := peers.Message{ID: "m1", From: "sender", Content: "in flight"}
+	spoolAppend("original", m)
+	s.setName("switched")
+	s.deliver("original", m, func() {})
+
+	if got := spoolPeek(t, "original"); len(got) != 0 {
+		t.Errorf("delivered message left in original spool: %+v", got)
 	}
 }
 
@@ -231,7 +248,7 @@ func TestReplyLinkThroughTheServer(t *testing.T) {
 	if out := call(t, s, buf, "message_status", map[string]string{"id": q.ID}); !strings.Contains(out, "no receipt") {
 		t.Errorf("before delivery: %s", out)
 	}
-	s.notifyMessage(q, false)
+	s.notifyMessage("reader", q, false)
 	if len(posted) != 1 || !strings.Contains(posted[0], "[cp3 message "+q.ID+" from asker") || !strings.Contains(posted[0], `reply_to="`+q.ID+`"`) {
 		t.Fatalf("header does not carry the id to reply with: %q", posted)
 	}
@@ -257,7 +274,7 @@ func TestReplyLinkThroughTheServer(t *testing.T) {
 	}
 
 	// A reply arriving here names the message it answers and quotes it.
-	s.notifyMessage(peers.Message{ID: peers.NewID(), From: "asker", Content: "thanks", ReplyTo: "abc", Quote: "4222"}, true)
+	s.notifyMessage("reader", peers.Message{ID: peers.NewID(), From: "asker", Content: "thanks", ReplyTo: "abc", Quote: "4222"}, true)
 	if last := posted[len(posted)-1]; !strings.Contains(last, `replying to your message abc ("4222")`) || !strings.Contains(last, "delivered late") {
 		t.Errorf("reply header: %q", last)
 	}
@@ -265,7 +282,7 @@ func TestReplyLinkThroughTheServer(t *testing.T) {
 	// A post that failed is not a receipt.
 	s.post = func(string) error { return errors.New("socket gone") }
 	lost := peers.Message{ID: peers.NewID(), From: "asker", To: "reader", Content: "lost"}
-	s.notifyMessage(lost, false)
+	s.notifyMessage("reader", lost, false)
 	if out := call(t, s, buf, "message_status", map[string]string{"id": lost.ID}); !strings.Contains(out, "no receipt") {
 		t.Errorf("failed post recorded as shown: %s", out)
 	}

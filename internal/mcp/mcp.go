@@ -378,7 +378,7 @@ func Run() {
 			defer s.busy.RUnlock()
 			time.Sleep(replayDelay)
 			for _, m := range ms {
-				s.notifyMessage(m, true)
+				s.notifyMessage(s.name(), m, true)
 			}
 		}(missed)
 	}
@@ -523,7 +523,7 @@ func (s *server) tryReclaim(ctx context.Context) {
 			s.busy.RLock()
 			defer s.busy.RUnlock()
 			for _, m := range ms {
-				s.notifyMessage(m, true)
+				s.notifyMessage(want, m, true)
 			}
 		}(missed)
 	}
@@ -691,7 +691,7 @@ func (s *server) deliver(name string, m peers.Message, ack func()) {
 	// Durable FIRST: a message must survive this process dying before
 	// the post lands. The post's own success is the receipt that clears it.
 	spoolAppend(name, m)
-	s.notifyMessage(m, false)
+	s.notifyMessage(name, m, false)
 	ack()
 }
 
@@ -706,7 +706,7 @@ func (s *server) notice(text string) {
 // the spool once the socket took it; a failed post leaves it for check_messages
 // and the next start. replay marks a message a previous process received but
 // never surfaced, so the agent knows why it is arriving late.
-func (s *server) notifyMessage(m peers.Message, replay bool) {
+func (s *server) notifyMessage(spoolName string, m peers.Message, replay bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var from peers.Peer
@@ -723,7 +723,7 @@ func (s *server) notifyMessage(m peers.Message, replay bool) {
 		s.mu.Unlock()
 		return
 	}
-	spoolRemove(s.name(), []string{m.ID})
+	spoolRemove(spoolName, []string{m.ID})
 	s.shown(ctx, m)
 }
 
