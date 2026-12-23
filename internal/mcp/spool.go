@@ -48,9 +48,43 @@ func spoolAppend(agent string, m peers.Message) {
 	f.Write(append(b, '\n'))
 }
 
+type spooled struct {
+	name string
+	msg  peers.Message
+}
+
+func parseSpool(b []byte) []peers.Message {
+	var out []peers.Message
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var m peers.Message
+		if json.Unmarshal([]byte(line), &m) == nil {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// spoolRead returns everything queued for the agent without deleting the file.
+// Replay uses this so entries stay on disk until each post succeeds.
+func spoolRead(agent string) []peers.Message {
+	p := spoolPath(agent)
+	if p == "" {
+		return nil
+	}
+	spoolMu.Lock()
+	defer spoolMu.Unlock()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil
+	}
+	return parseSpool(b)
+}
+
 // spoolDrain returns everything the agent hasn't taken yet and clears the file.
-// Called when the agent demonstrably has the messages: check_messages, or a
-// startup replay into a live session.
+// Called by check_messages, which hands the messages directly to the agent.
 func spoolDrain(agent string) []peers.Message {
 	p := spoolPath(agent)
 	if p == "" {
@@ -62,18 +96,8 @@ func spoolDrain(agent string) []peers.Message {
 	if err != nil {
 		return nil
 	}
-	var out []peers.Message
-	for _, line := range strings.Split(string(b), "\n") {
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
-		var m peers.Message
-		if json.Unmarshal([]byte(line), &m) == nil {
-			out = append(out, m)
-		}
-	}
 	os.Remove(p)
-	return out
+	return parseSpool(b)
 }
 
 // spoolRemove drops specific message ids, leaving the rest queued. This is the

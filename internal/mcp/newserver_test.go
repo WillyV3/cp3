@@ -3,6 +3,7 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"testing"
 
@@ -135,7 +136,8 @@ func TestNewServerPrefersTeammateNameOverSharedDirMarker(t *testing.T) {
 }
 
 // Spool replay: the rover fix. A message received by a dead process must be
-// returned for replay, and drained so it cannot double-deliver.
+// returned for replay, and cleared once its replay post succeeds so it cannot
+// double-deliver.
 func TestNewServerSpoolReplay(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	c := newTestClient(t)
@@ -145,17 +147,58 @@ func TestNewServerSpoolReplay(t *testing.T) {
 	}
 	spoolAppend("rover", peers.Message{ID: "m1", From: "caretaker", Content: "the briefing"})
 
-	s, missed := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, envFor(dir, 4245))
+	e := envFor(dir, 4245)
+	e.post = func(string) error { return nil }
+	s, missed := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, e)
 	if s.me != "rover" {
 		t.Fatalf("identity: got %q", s.me)
 	}
-	if len(missed) != 1 || missed[0].Content != "the briefing" {
+	if len(missed) != 1 || missed[0].msg.Content != "the briefing" {
 		t.Fatalf("spool not returned for replay: %+v", missed)
 	}
-	// Drained: a second startup must not replay it again.
-	_, again := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, envFor(dir, 4245))
+	s.replay(missed)
+	// Cleared after post succeeds: a second startup must not replay it again.
+	_, again := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, e)
 	if len(again) != 0 {
 		t.Errorf("spool replayed twice: %+v", again)
+	}
+}
+
+// Spool entries must stay on disk until their replay post succeeds: dying
+// before replay runs or hitting a post failure must not lose them.
+func TestNewServerSpoolReplaySurvivesFailedPost(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	c := newTestClient(t)
+	dir := t.TempDir() + "/rover"
+	if err := mkdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	spoolAppend("rover", peers.Message{ID: "m1", From: "caretaker", Content: "first"})
+	spoolAppend("rover", peers.Message{ID: "m2", From: "caretaker", Content: "second"})
+
+	e := envFor(dir, 4247)
+	e.post = func(string) error { return errors.New("socket gone") }
+	s, missed := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, e)
+	if len(missed) != 2 {
+		t.Fatalf("got %d missed messages, want 2", len(missed))
+	}
+	s.replay(missed)
+	if got := spoolRead("rover"); len(got) != 2 || got[0].ID != "m1" || got[1].ID != "m2" {
+		t.Fatalf("failed replay lost spool entries: %+v", got)
+	}
+
+	var posted []string
+	e.post = func(text string) error { posted = append(posted, text); return nil }
+	s2, missed2 := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, e)
+	if len(missed2) != 2 {
+		t.Fatalf("rerun got %d missed messages, want 2", len(missed2))
+	}
+	s2.replay(missed2)
+	if len(posted) != 2 {
+		t.Fatalf("rerun posted %d messages, want 2", len(posted))
+	}
+	if got := spoolRead("rover"); len(got) != 0 {
+		t.Errorf("spool not empty after successful replay: %+v", got)
 	}
 }
 

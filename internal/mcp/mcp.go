@@ -237,7 +237,7 @@ type sessionEnv struct {
 // newServer resolves this session's identity and returns the server plus any
 // messages a previous process received but never surfaced. Pure policy: no
 // dialing, no stdio, no exits, no goroutines — the caller owns those.
-func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv) (*server, []peers.Message) {
+func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv) (*server, []spooled) {
 	s := &server{
 		t:         t,
 		c:         c,
@@ -298,18 +298,34 @@ func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv)
 
 	// Anything a previous process received but never got in front of a human:
 	// rover's exact case — acked by a process that died, so a reconnect had
-	// nothing to replay from the stream. The spool has it. Drain the claimed
+	// nothing to replay from the stream. The spool has it. Read without
+	// deleting so entries survive a crash during replayDelay or a failed post;
+	// replay removes each entry only once s.post succeeds. Check the claimed
 	// name AND the configured one: a reconnect may land on a suffixed twin
 	// (rovertest -> rovertest-omarchy) while the spool sits under the name the
 	// sender actually addressed. Missing that orphans the message.
-	var missed []peers.Message
+	var missed []spooled
 	if n := s.me; n != "" {
-		missed = spoolDrain(n)
+		for _, m := range spoolRead(n) {
+			missed = append(missed, spooled{name: n, msg: m})
+		}
 		if s.configured != "" && s.configured != n {
-			missed = append(missed, spoolDrain(s.configured)...)
+			for _, m := range spoolRead(s.configured) {
+				missed = append(missed, spooled{name: s.configured, msg: m})
+			}
 		}
 	}
 	return s, missed
+}
+
+// replay posts spooled messages into the session, removing each entry from its
+// spool only once s.post succeeds. Entries stay on disk until shown.
+func (s *server) replay(ms []spooled) {
+	s.busy.RLock()
+	defer s.busy.RUnlock()
+	for _, e := range ms {
+		s.notifyMessage(e.name, e.msg, true)
+	}
 }
 
 // replayDelay lets the session finish initializing before late messages land.
@@ -373,13 +389,9 @@ func Run() {
 	})
 
 	if len(missed) > 0 {
-		go func(ms []peers.Message) {
-			s.busy.RLock() // these are off the disk and only in memory until shown
-			defer s.busy.RUnlock()
+		go func(ms []spooled) {
 			time.Sleep(replayDelay)
-			for _, m := range ms {
-				s.notifyMessage(s.name(), m, true)
-			}
+			s.replay(ms)
 		}(missed)
 	}
 	if s.reload = newReloader(); s.reload != nil {
@@ -518,14 +530,12 @@ func (s *server) tryReclaim(ctx context.Context) {
 	if old == "" {
 		was = "you had been running unnamed"
 	}
-	if missed := spoolDrain(want); len(missed) > 0 {
-		go func(ms []peers.Message) {
-			s.busy.RLock()
-			defer s.busy.RUnlock()
-			for _, m := range ms {
-				s.notifyMessage(want, m, true)
-			}
-		}(missed)
+	if raw := spoolRead(want); len(raw) > 0 {
+		missed := make([]spooled, len(raw))
+		for i, m := range raw {
+			missed[i] = spooled{name: want, msg: m}
+		}
+		go s.replay(missed)
 	}
 	logf("reclaimed %q (was %q)", want, old)
 	s.notice(fmt.Sprintf("Identity repaired: you are now %q (the name freed up; %s). No action needed.", want, was))
