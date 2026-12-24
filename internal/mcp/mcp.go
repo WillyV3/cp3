@@ -251,13 +251,24 @@ func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv)
 	// addressable residents: no claim, no presence, no register event — they
 	// can still send and list.
 	if !e.ephemeral {
-		// Session continuity beats directory discovery: if THIS Claude
-		// session already had an identity (state file survives MCP
-		// reconnects — same claude pid), take it back. Without this, an
-		// MCP restart re-reads the dir file, and in syncthing-shared dirs
-		// that file may name a DIFFERENT machine's agent — the root of the
-		// astrobot/sontara-mobile involuntary-rename incident.
-		if st := ReadState(e.parentPID); st.Claimed != "" || st.Wanted != "" {
+		if job := parkedJob(e.parentPID); job != "" {
+			if st := ReadState(e.parentPID); st.Wanted != "" {
+				s.configured = st.Wanted
+			} else if st.Claimed != "" {
+				s.configured = st.Claimed
+			} else {
+				name, source := peers.ResolveIdentity(e.cwd, e.asName)
+				name, _ = preferTeammateName(name, source)
+				s.configured = name
+			}
+			logf("parent claude parked in background job %s; starting unnamed (want %q)", job, s.configured)
+		} else if st := ReadState(e.parentPID); st.Claimed != "" || st.Wanted != "" {
+			// Session continuity beats directory discovery: if THIS Claude
+			// session already had an identity (state file survives MCP
+			// reconnects — same claude pid), take it back. Without this, an
+			// MCP restart re-reads the dir file, and in syncthing-shared dirs
+			// that file may name a DIFFERENT machine's agent — the root of the
+			// astrobot/sontara-mobile involuntary-rename incident.
 			s.configured = st.Wanted
 			prev := st.Claimed
 			if prev == "" {
@@ -408,7 +419,7 @@ func Run() {
 		// trying to pick it up as soon as it frees (zero-touch repair).
 		s.ensureHeartbeat(ctx)
 	}
-	if want := s.wanted(); s.name() == "" && want != "" {
+	if want := s.wanted(); s.name() == "" && want != "" && parkedJob(s.parentPID) == "" {
 		// Ephemeral from birth: claimIdentity already logged this to
 		// stderr, which nobody watches in a live TUI session. A session
 		// that's silently off the roster is worse than one that fails to
@@ -583,6 +594,10 @@ func (s *server) heartbeat(ctx context.Context) {
 
 // tick is one heartbeat: try for the wanted name, then keep the held one alive.
 func (s *server) tick(ctx context.Context) {
+	if job := parkedJob(s.parentPID); job != "" {
+		s.park(ctx, job)
+		return
+	}
 	s.tryReclaim(ctx)
 	cur := s.name()
 	if cur == "" {
@@ -717,6 +732,13 @@ func (s *server) notice(text string) {
 // and the next start. replay marks a message a previous process received but
 // never surfaced, so the agent knows why it is arriving late.
 func (s *server) notifyMessage(spoolName string, m peers.Message, replay bool) {
+	if job := parkedJob(s.parentPID); job != "" {
+		logf("message %s from %s not delivered: parent claude parked in job %s", m.ID, m.From, job)
+		s.mu.Lock()
+		s.unread = append(s.unread, m)
+		s.mu.Unlock()
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	var from peers.Peer
