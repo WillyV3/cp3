@@ -68,9 +68,9 @@ func TestParkedTickReleasesNameAndStopsShowing(t *testing.T) {
 	s.setPushCancel(pushCancel)
 	go s.pushLoop(pushCtx, "rover")
 
-	writeClaudeSession(t, 4242, `{"pid":4242,"sessionId":"s-1","kind":"interactive","parkedJobId":"a8607d75"}`)
+	writeClaudeSession(t, 4242, `{"pid":4242,"sessionId":"s-1","kind":"interactive","parkedJobId":"job0c0de"}`)
 	writeClaudeSession(t, 9999, "{garbage sibling json")
-	writeBgJob(t, os.Getpid(), "a8607d75")
+	writeBgJob(t, os.Getpid(), "job0c0de")
 
 	s.tick(ctx)
 
@@ -140,7 +140,7 @@ func TestParkedJobEndsReclaimsName(t *testing.T) {
 			name: "stale parkedJobId with dead job pid",
 			endJob: func(t *testing.T, _ int) {
 				removeClaudeSession(t, os.Getpid())
-				writeBgJob(t, 2147480000, "a8607d75")
+				writeBgJob(t, 2147480000, "job0c0de")
 			},
 		},
 		{
@@ -165,8 +165,8 @@ func TestParkedJobEndsReclaimsName(t *testing.T) {
 			s.setWanted("rover")
 			s.post = func(string) error { return nil }
 
-			writeClaudeSession(t, parentPID, fmt.Sprintf(`{"pid":%d,"sessionId":"s-1","kind":"interactive","parkedJobId":"a8607d75"}`, parentPID))
-			writeBgJob(t, os.Getpid(), "a8607d75")
+			writeClaudeSession(t, parentPID, fmt.Sprintf(`{"pid":%d,"sessionId":"s-1","kind":"interactive","parkedJobId":"job0c0de"}`, parentPID))
+			writeBgJob(t, os.Getpid(), "job0c0de")
 			s.tick(ctx)
 			if got := s.name(); got != "" {
 				t.Fatalf("precondition: expected unnamed while parked, got %q", got)
@@ -265,8 +265,8 @@ func TestNotifyMessageWhileParkedKeepsSpoolAndSkipsShown(t *testing.T) {
 	posted := false
 	s.post = func(string) error { posted = true; return nil }
 
-	writeClaudeSession(t, 4246, `{"pid":4246,"sessionId":"s-1","kind":"interactive","parkedJobId":"a8607d75"}`)
-	writeBgJob(t, os.Getpid(), "a8607d75")
+	writeClaudeSession(t, 4246, `{"pid":4246,"sessionId":"s-1","kind":"interactive","parkedJobId":"job0c0de"}`)
+	writeBgJob(t, os.Getpid(), "job0c0de")
 
 	m := peers.Message{ID: peers.NewID(), From: "asker", To: "rover", Content: "hold for later"}
 	spoolAppend("rover", m)
@@ -296,8 +296,8 @@ func TestNewServerStartsUnnamedWhileParked(t *testing.T) {
 		if err := mkdir(dir); err != nil {
 			t.Fatal(err)
 		}
-		writeClaudeSession(t, 4247, `{"pid":4247,"sessionId":"s-1","kind":"interactive","parkedJobId":"a8607d75"}`)
-		writeBgJob(t, os.Getpid(), "a8607d75")
+		writeClaudeSession(t, 4247, `{"pid":4247,"sessionId":"s-1","kind":"interactive","parkedJobId":"job0c0de"}`)
+		writeBgJob(t, os.Getpid(), "job0c0de")
 
 		s, missed := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, envFor(dir, 4247))
 		if s.me != "" {
@@ -323,8 +323,8 @@ func TestNewServerStartsUnnamedWhileParked(t *testing.T) {
 		if err := mkdir(dir); err != nil {
 			t.Fatal(err)
 		}
-		writeClaudeSession(t, 4248, `{"pid":4248,"sessionId":"s-1","kind":"interactive","parkedJobId":"a8607d75"}`)
-		writeBgJob(t, os.Getpid(), "a8607d75")
+		writeClaudeSession(t, 4248, `{"pid":4248,"sessionId":"s-1","kind":"interactive","parkedJobId":"job0c0de"}`)
+		writeBgJob(t, os.Getpid(), "job0c0de")
 
 		s, _ := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, envFor(dir, 4248))
 		if s.me != "" {
@@ -363,7 +363,7 @@ func selfStartTime(t *testing.T) string {
 
 func TestParkedJobProcStart(t *testing.T) {
 	const parentPID = 4249
-	const jobID = "a8607d75"
+	const jobID = "job0c0de"
 
 	t.Run("live pid wrong procStart is not parked", func(t *testing.T) {
 		selfStart := selfStartTime(t)
@@ -419,8 +419,8 @@ func TestParkedReleaseErrorKeepsNameAndStateUntilRetry(t *testing.T) {
 	t.Cleanup(func() { s.setPushCancel(nil) })
 	s.setPushCancel(pushCancel)
 
-	writeClaudeSession(t, s.parentPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":"a8607d75"}`, s.parentPID))
-	writeBgJob(t, os.Getpid(), "a8607d75")
+	writeClaudeSession(t, s.parentPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":"job0c0de"}`, s.parentPID))
+	writeBgJob(t, os.Getpid(), "job0c0de")
 
 	dead, cancel := context.WithCancel(context.Background())
 	cancel()

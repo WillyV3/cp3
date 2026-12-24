@@ -75,8 +75,8 @@ func (p *postLog) has(sub string) bool {
 
 func parkFront(t *testing.T, frontPID int, jobPID int, procStart string) {
 	t.Helper()
-	writeClaudeSession(t, frontPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":"a8607d75"}`, frontPID))
-	body := fmt.Sprintf(`{"pid":%d,"kind":"bg","jobId":"a8607d75"`, jobPID)
+	writeClaudeSession(t, frontPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":"job0c0de"}`, frontPID))
+	body := fmt.Sprintf(`{"pid":%d,"kind":"bg","jobId":"job0c0de"`, jobPID)
 	if procStart != "" {
 		body += fmt.Sprintf(`,"procStart":%q`, procStart)
 	}
@@ -185,7 +185,7 @@ func TestBreakTornJobFileBeforeJobReclaims(t *testing.T) {
 	writeClaudeSession(t, os.Getpid(), "")
 	f.tick(ctx) // torn read => not parked => reclaims
 	bounced := f.name() == "rover"
-	writeBgJob(t, os.Getpid(), "a8607d75")
+	writeBgJob(t, os.Getpid(), "job0c0de")
 	f.tick(ctx) // parks again
 	b.tick(ctx) // B takes it
 	writeClaudeSession(t, os.Getpid(), "")

@@ -579,11 +579,11 @@ func TestSaveParkedWithLiveJob(t *testing.T) {
 
 	e.sessionFileRaw(t, frontPID, map[string]any{
 		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
-		"cwd": cwd, "parkedJobId": "a8607d75",
+		"cwd": cwd, "parkedJobId": "job0c0de",
 	})
 	e.sessionFileRaw(t, jobPID, map[string]any{
 		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
-		"jobId": "a8607d75", "cwd": cwd,
+		"jobId": "job0c0de", "cwd": cwd,
 	})
 	e.stateFileFull(t, frontPID, "", "caretaker", 0)
 	e.stateFileFull(t, jobPID, "caretaker", "caretaker", jobPID)
@@ -630,11 +630,11 @@ func TestSaveParkedWithDeadJob(t *testing.T) {
 
 	e.sessionFileRaw(t, frontPID, map[string]any{
 		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
-		"cwd": "/work", "parkedJobId": "a8607d75",
+		"cwd": "/work", "parkedJobId": "job0c0de",
 	})
 	e.sessionFileRaw(t, deadPID, map[string]any{
 		"pid": deadPID, "sessionId": idBeta, "kind": "bg",
-		"jobId": "a8607d75", "cwd": "/work",
+		"jobId": "job0c0de", "cwd": "/work",
 	})
 	e.stateFileFull(t, frontPID, "alpha", "alpha", 0)
 	e.stateFileFull(t, deadPID, "stale-job", "", 0)
@@ -695,11 +695,11 @@ func TestRestoreSkipsRunningParkedConversation(t *testing.T) {
 
 	e.sessionFileRaw(t, frontPID, map[string]any{
 		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
-		"cwd": cwd, "parkedJobId": "a8607d75",
+		"cwd": cwd, "parkedJobId": "job0c0de",
 	})
 	e.sessionFileRaw(t, jobPID, map[string]any{
 		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
-		"jobId": "a8607d75", "cwd": cwd,
+		"jobId": "job0c0de", "cwd": cwd,
 	})
 	e.stateFileFull(t, frontPID, "", "caretaker", 0)
 	e.stateFileFull(t, jobPID, "caretaker", "caretaker", 0)
@@ -751,7 +751,7 @@ func TestSaveParkedJobProcStart(t *testing.T) {
 
 	e.sessionFileRaw(t, frontPID, map[string]any{
 		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
-		"cwd": "/work", "parkedJobId": "a8607d75",
+		"cwd": "/work", "parkedJobId": "job0c0de",
 	})
 	e.stateFileFull(t, frontPID, "alpha", "alpha", 0)
 	e.stateFileFull(t, jobPID, "caretaker", "caretaker", 0)
@@ -759,7 +759,7 @@ func TestSaveParkedJobProcStart(t *testing.T) {
 	// Reused pid (wrong procStart): job must be ignored, front saved as-is.
 	e.sessionFileRaw(t, jobPID, map[string]any{
 		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
-		"jobId": "a8607d75", "cwd": "/work", "procStart": wrongStart,
+		"jobId": "job0c0de", "cwd": "/work", "procStart": wrongStart,
 	})
 	var out bytes.Buffer
 	if err := runSave(&out); err != nil {
@@ -773,7 +773,7 @@ func TestSaveParkedJobProcStart(t *testing.T) {
 	// Matching procStart: job's conversation and name are saved.
 	e.sessionFileRaw(t, jobPID, map[string]any{
 		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
-		"jobId": "a8607d75", "cwd": "/work", "procStart": selfStart,
+		"jobId": "job0c0de", "cwd": "/work", "procStart": selfStart,
 	})
 	out.Reset()
 	if err := runSave(&out); err != nil {
