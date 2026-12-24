@@ -7,12 +7,43 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
 
 func pidAlive(pid int) bool {
 	return pid > 0 && !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
+}
+
+// procStartTime returns field 22 (starttime) from /proc/<pid>/stat, or
+// ("", false) when /proc is unavailable or unreadable (e.g. macOS).
+func procStartTime(pid int) (string, bool) {
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return "", false
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return "", false
+	}
+	fields := strings.Fields(s[i+1:])
+	if len(fields) <= 19 {
+		return "", false
+	}
+	return fields[19], true
+}
+
+func sameProcess(pid int, procStart string) bool {
+	if !pidAlive(pid) {
+		return false
+	}
+	if procStart == "" {
+		return true
+	}
+	got, ok := procStartTime(pid)
+	return !ok || got == procStart
 }
 
 // parkedJob returns the background job id when the parent Claude process has
@@ -51,13 +82,14 @@ func parkedJob(parentPID int) string {
 			continue
 		}
 		var job struct {
-			PID   int    `json:"pid"`
-			JobID string `json:"jobId"`
+			PID       int    `json:"pid"`
+			JobID     string `json:"jobId"`
+			ProcStart string `json:"procStart"`
 		}
 		if json.Unmarshal(b, &job) != nil {
 			continue
 		}
-		if job.JobID == parent.ParkedJobID && pidAlive(job.PID) {
+		if job.JobID == parent.ParkedJobID && sameProcess(job.PID, job.ProcStart) {
 			return parent.ParkedJobID
 		}
 	}
@@ -75,14 +107,17 @@ func (s *server) park(ctx context.Context, jobID string) {
 		return
 	}
 	s.setPushCancel(nil)
-	s.setName("")
 	p := s.peer("parked")
 	p.Agent = cur
 	rctx, rcancel := context.WithTimeout(ctx, 2*time.Second)
-	if err := s.c.Release(rctx, p); err != nil {
-		logf("release %q: %v", cur, err)
-	}
+	err := s.c.Release(rctx, p)
 	rcancel()
+	if err != nil {
+		s.claimMu.Unlock()
+		logf("release %q: %v (will retry next tick)", cur, err)
+		return
+	}
+	s.setName("")
 	s.writeState()
 	s.claimMu.Unlock()
 	logf("parent claude parked its conversation into background job %s: gave up %q so the job's session can take it", jobID, cur)

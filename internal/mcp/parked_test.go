@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -340,4 +341,106 @@ func TestNewServerStartsUnnamedWhileParked(t *testing.T) {
 			t.Errorf("parked restart registered presence: %+v", list)
 		}
 	})
+}
+
+func selfStartTime(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		t.Skipf("/proc/self/stat unreadable: %v", err)
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		t.Fatalf("unexpected /proc/self/stat: %q", s)
+	}
+	fields := strings.Fields(s[i+1:])
+	if len(fields) <= 19 {
+		t.Fatalf("too few fields in /proc/self/stat: %d", len(fields))
+	}
+	return fields[19]
+}
+
+func TestParkedJobProcStart(t *testing.T) {
+	const parentPID = 4249
+	const jobID = "a8607d75"
+
+	t.Run("live pid wrong procStart is not parked", func(t *testing.T) {
+		selfStart := selfStartTime(t)
+		wrong := "1"
+		if selfStart == wrong {
+			wrong = "2"
+		}
+		t.Setenv("HOME", t.TempDir())
+		writeClaudeSession(t, parentPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":%q}`, parentPID, jobID))
+		writeClaudeSession(t, os.Getpid(), fmt.Sprintf(`{"pid":%d,"kind":"bg","jobId":%q,"procStart":%q}`, os.Getpid(), jobID, wrong))
+		if got := parkedJob(parentPID); got != "" {
+			t.Errorf("parkedJob = %q, want empty on procStart mismatch", got)
+		}
+	})
+
+	t.Run("live pid matching procStart is parked", func(t *testing.T) {
+		selfStart := selfStartTime(t)
+		t.Setenv("HOME", t.TempDir())
+		writeClaudeSession(t, parentPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":%q}`, parentPID, jobID))
+		writeClaudeSession(t, os.Getpid(), fmt.Sprintf(`{"pid":%d,"kind":"bg","jobId":%q,"procStart":%q}`, os.Getpid(), jobID, selfStart))
+		if got := parkedJob(parentPID); got != jobID {
+			t.Errorf("parkedJob = %q, want %q on matching procStart", got, jobID)
+		}
+	})
+
+	t.Run("missing procStart falls back to pidAlive", func(t *testing.T) {
+		t.Setenv("HOME", t.TempDir())
+		writeClaudeSession(t, parentPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":%q}`, parentPID, jobID))
+		writeBgJob(t, os.Getpid(), jobID)
+		if got := parkedJob(parentPID); got != jobID {
+			t.Errorf("parkedJob with live pid and missing procStart = %q, want %q", got, jobID)
+		}
+		removeClaudeSession(t, os.Getpid())
+		dead := exec.Command("true")
+		if err := dead.Run(); err != nil {
+			t.Fatal(err)
+		}
+		writeBgJob(t, dead.Process.Pid, jobID)
+		if got := parkedJob(parentPID); got != "" {
+			t.Errorf("parkedJob with dead pid and missing procStart = %q, want empty", got)
+		}
+	})
+}
+
+func TestParkedReleaseErrorKeepsNameAndStateUntilRetry(t *testing.T) {
+	s, _ := testServer(t, "rover")
+	t.Setenv("HOME", t.TempDir())
+	s.parentPID = 4260
+	s.setWanted("rover")
+	s.writeState()
+
+	pushCtx, pushCancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { s.setPushCancel(nil) })
+	s.setPushCancel(pushCancel)
+
+	writeClaudeSession(t, s.parentPID, fmt.Sprintf(`{"pid":%d,"kind":"interactive","parkedJobId":"a8607d75"}`, s.parentPID))
+	writeBgJob(t, os.Getpid(), "a8607d75")
+
+	dead, cancel := context.WithCancel(context.Background())
+	cancel()
+	s.tick(dead)
+
+	if pushCtx.Err() == nil {
+		t.Error("expected push consumption to stop even when Release fails")
+	}
+	if got := s.name(); got != "rover" {
+		t.Fatalf("after failed Release: name=%q, want rover", got)
+	}
+	if st := ReadState(s.parentPID); st.Claimed != "rover" {
+		t.Fatalf("after failed Release: state=%+v, want Claimed=rover", st)
+	}
+
+	s.tick(context.Background())
+	if got := s.name(); got != "" {
+		t.Fatalf("after healthy retry: name=%q, want empty", got)
+	}
+	if st := ReadState(s.parentPID); st.Claimed != "" || st.Wanted != "rover" {
+		t.Fatalf("after healthy retry: state=%+v, want Claimed=\"\" Wanted=rover", st)
+	}
 }

@@ -79,6 +79,9 @@ func pruneStale(dir string) {
 	}
 	cutoff := timeNow().Add(-7 * 24 * timeHour)
 	for _, e := range ents {
+		if pid, err := strconv.Atoi(e.Name()); err == nil && pidAlive(pid) {
+			continue
+		}
 		if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
 			os.Remove(filepath.Join(dir, e.Name()))
 		}

@@ -66,6 +66,29 @@ func pidAlive(pid int) bool {
 	return pid > 0 && !errors.Is(syscall.Kill(pid, 0), syscall.ESRCH)
 }
 
+func sameProcess(pid int, procStart string) bool {
+	if !pidAlive(pid) {
+		return false
+	}
+	if procStart == "" {
+		return true
+	}
+	b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
+	if err != nil {
+		return true
+	}
+	s := string(b)
+	i := strings.LastIndexByte(s, ')')
+	if i < 0 {
+		return true
+	}
+	fields := strings.Fields(s[i+1:])
+	if len(fields) <= 19 {
+		return true
+	}
+	return fields[19] == procStart
+}
+
 func liveSessions() ([]liveSession, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -80,6 +103,7 @@ func liveSessions() ([]liveSession, error) {
 		Tmux        string `json:"tmux"`
 		ParkedJobID string `json:"parkedJobId"`
 		JobID       string `json:"jobId"`
+		ProcStart   string `json:"procStart"`
 	}
 	var interactive []rawSession
 	jobs := map[string]rawSession{}
@@ -92,7 +116,7 @@ func liveSessions() ([]liveSession, error) {
 		if json.Unmarshal(b, &s) != nil || !pidAlive(s.PID) {
 			continue
 		}
-		if s.JobID != "" {
+		if s.JobID != "" && sameProcess(s.PID, s.ProcStart) {
 			jobs[s.JobID] = s
 		}
 		if s.Kind == "" || s.Kind == "interactive" {

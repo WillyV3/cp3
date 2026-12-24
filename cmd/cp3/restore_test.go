@@ -724,3 +724,63 @@ func TestRestoreSkipsRunningParkedConversation(t *testing.T) {
 		t.Fatalf("stand-in ran for older record of parked peer: %v", ents)
 	}
 }
+
+func TestSaveParkedJobProcStart(t *testing.T) {
+	b, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		t.Skipf("/proc/self/stat unreadable: %v", err)
+	}
+	s := string(b)
+	idx := strings.LastIndexByte(s, ')')
+	if idx < 0 {
+		t.Fatalf("unexpected /proc/self/stat: %q", s)
+	}
+	fields := strings.Fields(s[idx+1:])
+	if len(fields) <= 19 {
+		t.Fatalf("too few fields in /proc/self/stat: %d", len(fields))
+	}
+	selfStart := fields[19]
+	wrongStart := "1"
+	if selfStart == wrongStart {
+		wrongStart = "2"
+	}
+
+	e := newEnv(t)
+	frontPID := startFakeClaude(t, "--chrome")
+	jobPID := os.Getpid()
+
+	e.sessionFileRaw(t, frontPID, map[string]any{
+		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
+		"cwd": "/work", "parkedJobId": "a8607d75",
+	})
+	e.stateFileFull(t, frontPID, "alpha", "alpha", 0)
+	e.stateFileFull(t, jobPID, "caretaker", "caretaker", 0)
+
+	// Reused pid (wrong procStart): job must be ignored, front saved as-is.
+	e.sessionFileRaw(t, jobPID, map[string]any{
+		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
+		"jobId": "a8607d75", "cwd": "/work", "procStart": wrongStart,
+	})
+	var out bytes.Buffer
+	if err := runSave(&out); err != nil {
+		t.Fatal(err)
+	}
+	wantFront := []savedPeer{{Name: "alpha", ID: idAlpha, Cwd: "/work", Flags: []string{"--chrome"}}}
+	if got := readRecord(t).Peers; !reflect.DeepEqual(got, wantFront) {
+		t.Fatalf("wrong procStart should ignore reused job pid:\n got %+v\nwant %+v", got, wantFront)
+	}
+
+	// Matching procStart: job's conversation and name are saved.
+	e.sessionFileRaw(t, jobPID, map[string]any{
+		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
+		"jobId": "a8607d75", "cwd": "/work", "procStart": selfStart,
+	})
+	out.Reset()
+	if err := runSave(&out); err != nil {
+		t.Fatal(err)
+	}
+	wantJob := []savedPeer{{Name: "caretaker", ID: idBeta, Cwd: "/work", Flags: []string{"--chrome"}}}
+	if got := readRecord(t).Peers; !reflect.DeepEqual(got, wantJob) {
+		t.Fatalf("matching procStart should save job:\n got %+v\nwant %+v", got, wantJob)
+	}
+}
