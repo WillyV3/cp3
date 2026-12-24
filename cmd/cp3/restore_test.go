@@ -189,7 +189,7 @@ func standinArgs(rec string) []string {
 func (e testEnv) waitLive(t *testing.T, ids ...string) {
 	t.Helper()
 	waitUntil(t, fmt.Sprintf("live sessions %v", ids), func() bool {
-		live, _ := liveSessions()
+		live, _, _ := liveSessions()
 		have := []string{}
 		for _, s := range live {
 			have = append(have, s.ID)
@@ -240,9 +240,20 @@ func TestResumeFlags(t *testing.T) {
 		{"bare resume last", []string{"--chrome", "--resume"}, []string{"--chrome"}},
 		{"resume id", []string{"--dangerously-skip-permissions", "--resume", "abc"}, []string{"--dangerously-skip-permissions"}},
 		{"short r id", []string{"-r", "abc", "--chrome"}, []string{"--chrome"}},
+		{"short r equals", []string{"-r=abc", "--chrome"}, []string{"--chrome"}},
 		{"continue", []string{"-c", "--verbose"}, []string{"--verbose"}},
 		{"long continue", []string{"--continue"}, nil},
 		{"resume equals", []string{"--resume=abc", "--chrome"}, []string{"--chrome"}},
+		{"fork session", []string{"--fork-session", "--chrome"}, []string{"--chrome"}},
+		{"fork session prompt", []string{"--fork-session", "do it", "--chrome"}, nil},
+		{"session id", []string{"--session-id", idAlpha, "--model", "opus"}, []string{"--model", "opus"}},
+		{"session id equals", []string{"--session-id=" + idAlpha, "--chrome"}, []string{"--chrome"}},
+		{"from pr", []string{"--from-pr", "12", "--chrome"}, []string{"--chrome"}},
+		{"from pr equals", []string{"--from-pr=12", "--chrome"}, []string{"--chrome"}},
+		{"from pr bare", []string{"--from-pr", "--chrome"}, []string{"--chrome"}},
+		{"teleport", []string{"--teleport", "x", "--chrome"}, []string{"--chrome"}},
+		{"teleport equals", []string{"--teleport=x", "--chrome"}, []string{"--chrome"}},
+		{"all pickers", []string{"--fork-session", "--session-id", idAlpha, "--from-pr", "12", "--teleport", "x", "-r=old", "--model", "opus"}, []string{"--model", "opus"}},
 		{"model value kept", []string{"--model", "opus", "--chrome"}, []string{"--model", "opus", "--chrome"}},
 		{"flag equals value", []string{"--model=opus"}, []string{"--model=opus"}},
 		{"prompt after bool dropped", []string{"--dangerously-skip-permissions", "fix the bug"}, []string{"--dangerously-skip-permissions"}},
@@ -346,7 +357,7 @@ func TestSaveAndRestoreRoundTrip(t *testing.T) {
 	if len(started2) != 0 || strings.Count(text2, "already running") != 2 || strings.Contains(text2, "started in") {
 		t.Errorf("second restore should only skip:\n%s", text2)
 	}
-	live, _ := liveSessions()
+	live, _, _ := liveSessions()
 	if len(live) != 2 {
 		t.Errorf("%d live sessions after second restore, want 2", len(live))
 	}
@@ -782,5 +793,109 @@ func TestSaveParkedJobProcStart(t *testing.T) {
 	wantJob := []savedPeer{{Name: "caretaker", ID: idBeta, Cwd: "/work", Flags: []string{"--chrome"}}}
 	if got := readRecord(t).Peers; !reflect.DeepEqual(got, wantJob) {
 		t.Fatalf("matching procStart should save job:\n got %+v\nwant %+v", got, wantJob)
+	}
+}
+
+func TestRestoreLoneJobHoldsNameAndSaveIgnoresIt(t *testing.T) {
+	e := newEnv(t)
+	cwd := t.TempDir()
+	e.transcript(t, idAlpha)
+	e.transcript(t, idBeta)
+	jobPID := os.Getpid()
+	e.sessionFileRaw(t, jobPID, map[string]any{
+		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
+		"jobId": "job0c0de", "cwd": cwd,
+	})
+	e.stateFileFull(t, jobPID, "caretaker", "caretaker", jobPID)
+
+	// Older record with pre-park conversation under the same name must skip.
+	writeTestRecord(t, savedPeer{Name: "caretaker", ID: idAlpha, Cwd: cwd, Flags: []string{}, Session: "s1"})
+	text, started := restoreText(t, false)
+	if len(started) != 0 || !strings.Contains(text, "another conversation") || tmuxUp() {
+		t.Fatalf("want another-conversation skip for lone live job:\n%s", text)
+	}
+
+	// Save must still not record a lone job as its own peer.
+	if err := runSave(&bytes.Buffer{}); !errors.Is(err, errNoSessions) {
+		t.Fatalf("runSave with only a lone bg job: err = %v, want errNoSessions", err)
+	}
+}
+
+func TestSaveFrontProcStart(t *testing.T) {
+	b, err := os.ReadFile("/proc/self/stat")
+	if err != nil {
+		t.Skipf("/proc/self/stat unreadable: %v", err)
+	}
+	s := string(b)
+	idx := strings.LastIndexByte(s, ')')
+	if idx < 0 {
+		t.Fatalf("unexpected /proc/self/stat: %q", s)
+	}
+	fields := strings.Fields(s[idx+1:])
+	if len(fields) <= 19 {
+		t.Fatalf("too few fields in /proc/self/stat: %d", len(fields))
+	}
+	selfStart := fields[19]
+	wrongStart := "1"
+	if selfStart == wrongStart {
+		wrongStart = "2"
+	}
+
+	e := newEnv(t)
+	frontPID := os.Getpid()
+	e.sessionFileRaw(t, frontPID, map[string]any{
+		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
+		"cwd": "/work", "procStart": wrongStart,
+	})
+	if err := runSave(&bytes.Buffer{}); !errors.Is(err, errNoSessions) {
+		t.Fatalf("reused front pid should not be saved: err = %v, want errNoSessions", err)
+	}
+
+	e.sessionFileRaw(t, frontPID, map[string]any{
+		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
+		"cwd": "/work", "procStart": selfStart,
+	})
+	if err := runSave(&bytes.Buffer{}); err != nil {
+		t.Fatalf("matching front procStart should save: %v", err)
+	}
+	if got := readRecord(t).Peers; len(got) != 1 || got[0].ID != idAlpha {
+		t.Fatalf("got peers %+v, want 1 peer with id %s", got, idAlpha)
+	}
+}
+
+func TestSaveTornSessionFileRetryRecoversAndIgnoresDead(t *testing.T) {
+	e := newEnv(t)
+	a := startFakeClaude(t)
+	b := startFakeClaude(t)
+	e.sessionFile(t, a, idAlpha, "/work/a", "")
+	tornPath := filepath.Join(e.home, ".claude", "sessions", strconv.Itoa(b)+".json")
+	if err := os.WriteFile(tornPath, []byte(`{"pid":`+strconv.Itoa(b)+`,"sessionId":"bbbb`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dead pid with torn file must be ignored without failing save.
+	dead := exec.Command("true")
+	dead.Run()
+	deadPath := filepath.Join(e.home, ".claude", "sessions", strconv.Itoa(dead.Process.Pid)+".json")
+	if err := os.WriteFile(deadPath, []byte(`{"pid":`+strconv.Itoa(dead.Process.Pid)+`,"sessionId":"dead`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	retries := 0
+	origWait := retryWait
+	t.Cleanup(func() { retryWait = origWait })
+	retryWait = func() {
+		retries++
+		e.sessionFile(t, b, idBeta, "/work/b", "")
+	}
+
+	if err := runSave(&bytes.Buffer{}); err != nil {
+		t.Fatalf("runSave should recover after retry: %v", err)
+	}
+	if retries != 1 {
+		t.Fatalf("retries = %d, want 1", retries)
+	}
+	if n := len(readRecord(t).Peers); n != 2 {
+		t.Fatalf("got %d peers after torn-read recovery, want 2", n)
 	}
 }

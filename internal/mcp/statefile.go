@@ -19,7 +19,8 @@ type sessionState struct {
 	Wanted  string `json:"wanted"`
 	// MCPPID is the `cp3 mcp` process that wrote this. A newer server for the
 	// same Claude pid uses it to stop its predecessor (see yieldOlderSibling).
-	MCPPID int `json:"mcpPid,omitempty"`
+	MCPPID    int    `json:"mcpPid,omitempty"`
+	ProcStart string `json:"procStart,omitempty"`
 }
 
 func stateDir() string {
@@ -39,7 +40,8 @@ func StatePath(pid int) string {
 	return filepath.Join(d, strconv.Itoa(pid))
 }
 
-// ReadState loads the state for a claude pid ("" fields if absent/corrupt).
+// ReadState loads the state for a claude pid ("" fields if absent/corrupt, or
+// if procStart is recorded and /proc/<pid>/stat reports a different start time).
 func ReadState(pid int) sessionState {
 	var st sessionState
 	p := StatePath(pid)
@@ -50,7 +52,14 @@ func ReadState(pid int) sessionState {
 	if err != nil {
 		return st
 	}
-	json.Unmarshal(b, &st)
+	if json.Unmarshal(b, &st) != nil {
+		return sessionState{}
+	}
+	if st.ProcStart != "" {
+		if got, ok := procStartTime(pid); ok && got != st.ProcStart {
+			return sessionState{}
+		}
+	}
 	return st
 }
 
@@ -60,7 +69,13 @@ func (s *server) writeState() {
 		return
 	}
 	os.MkdirAll(filepath.Dir(p), 0o700)
-	b, _ := json.Marshal(sessionState{Claimed: s.name(), Wanted: s.wanted(), MCPPID: os.Getpid()})
+	procStart, _ := procStartTime(s.parentPID)
+	b, _ := json.Marshal(sessionState{
+		Claimed:   s.name(),
+		Wanted:    s.wanted(),
+		MCPPID:    os.Getpid(),
+		ProcStart: procStart,
+	})
 	os.WriteFile(p, b, 0o600)
 	pruneStale(filepath.Dir(p))
 }
@@ -79,11 +94,20 @@ func pruneStale(dir string) {
 	}
 	cutoff := timeNow().Add(-7 * 24 * timeHour)
 	for _, e := range ents {
-		if pid, err := strconv.Atoi(e.Name()); err == nil && pidAlive(pid) {
+		fi, err := e.Info()
+		if err != nil || !fi.ModTime().Before(cutoff) {
 			continue
 		}
-		if fi, err := e.Info(); err == nil && fi.ModTime().Before(cutoff) {
-			os.Remove(filepath.Join(dir, e.Name()))
+		path := filepath.Join(dir, e.Name())
+		if pid, err := strconv.Atoi(e.Name()); err == nil && pidAlive(pid) {
+			var st sessionState
+			if b, err := os.ReadFile(path); err == nil {
+				_ = json.Unmarshal(b, &st)
+			}
+			if sameProcess(pid, st.ProcStart) {
+				continue
+			}
 		}
+		os.Remove(path)
 	}
 }

@@ -89,42 +89,84 @@ func sameProcess(pid int, procStart string) bool {
 	return fields[19] == procStart
 }
 
-func liveSessions() ([]liveSession, error) {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return nil, err
-	}
-	files, _ := filepath.Glob(filepath.Join(home, ".claude", "sessions", "*.json"))
-	type rawSession struct {
-		PID         int    `json:"pid"`
-		SessionID   string `json:"sessionId"`
-		Cwd         string `json:"cwd"`
-		Kind        string `json:"kind"`
-		Tmux        string `json:"tmux"`
-		ParkedJobID string `json:"parkedJobId"`
-		JobID       string `json:"jobId"`
-		ProcStart   string `json:"procStart"`
-	}
-	var interactive []rawSession
-	jobs := map[string]rawSession{}
-	for _, f := range files {
-		b, err := os.ReadFile(f)
+var retryWait = func() { time.Sleep(50 * time.Millisecond) }
+
+type rawSession struct {
+	PID         int    `json:"pid"`
+	SessionID   string `json:"sessionId"`
+	Cwd         string `json:"cwd"`
+	Kind        string `json:"kind"`
+	Tmux        string `json:"tmux"`
+	ParkedJobID string `json:"parkedJobId"`
+	JobID       string `json:"jobId"`
+	ProcStart   string `json:"procStart"`
+}
+
+// readSessionFile reads and parses one ~/.claude/sessions/<pid>.json file.
+// Claude rewrites session files in place, so if a file fails to parse while
+// the pid named by the file is alive, it retries once after a short pause; if
+// it still fails for a live pid, it returns an error so save leaves the
+// existing record untouched.
+func readSessionFile(path string) (rawSession, bool, error) {
+	stem := strings.TrimSuffix(filepath.Base(path), ".json")
+	filePID, pidErr := strconv.Atoi(stem)
+
+	for attempt := range 2 {
+		b, err := os.ReadFile(path)
 		if err != nil {
-			continue
+			if errors.Is(err, os.ErrNotExist) {
+				return rawSession{}, false, nil
+			}
+			if pidErr != nil || !pidAlive(filePID) {
+				return rawSession{}, false, nil
+			}
+			if attempt == 0 {
+				retryWait()
+				continue
+			}
+			return rawSession{}, false, fmt.Errorf("read session file %s for live pid %d: %w", filepath.Base(path), filePID, err)
 		}
 		var s rawSession
-		if json.Unmarshal(b, &s) != nil || !pidAlive(s.PID) {
+		if err := json.Unmarshal(b, &s); err == nil {
+			return s, true, nil
+		} else {
+			if pidErr != nil || !pidAlive(filePID) {
+				return rawSession{}, false, nil
+			}
+			if attempt == 0 {
+				retryWait()
+				continue
+			}
+			return rawSession{}, false, fmt.Errorf("parse session file %s for live pid %d: %w", filepath.Base(path), filePID, err)
+		}
+	}
+	return rawSession{}, false, nil
+}
+
+func liveSessions() (interactive, liveJobs []liveSession, err error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil, err
+	}
+	files, _ := filepath.Glob(filepath.Join(home, ".claude", "sessions", "*.json"))
+	var fronts []rawSession
+	jobs := map[string]rawSession{}
+	for _, f := range files {
+		s, ok, err := readSessionFile(f)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !ok || !sameProcess(s.PID, s.ProcStart) {
 			continue
 		}
-		if s.JobID != "" && sameProcess(s.PID, s.ProcStart) {
+		if s.JobID != "" {
 			jobs[s.JobID] = s
 		}
 		if s.Kind == "" || s.Kind == "interactive" {
-			interactive = append(interactive, s)
+			fronts = append(fronts, s)
 		}
 	}
-	var out []liveSession
-	for _, s := range interactive {
+	for _, s := range fronts {
 		ls := liveSession{PID: s.PID, ID: s.SessionID, Cwd: s.Cwd, Tmux: s.Tmux}
 		if s.ParkedJobID != "" {
 			if job, ok := jobs[s.ParkedJobID]; ok && job.PID != s.PID {
@@ -134,9 +176,12 @@ func liveSessions() ([]liveSession, error) {
 				ls.JobPID = job.PID
 			}
 		}
-		out = append(out, ls)
+		interactive = append(interactive, ls)
 	}
-	return out, nil
+	for _, job := range jobs {
+		liveJobs = append(liveJobs, liveSession{PID: job.PID, ID: job.SessionID, Cwd: job.Cwd})
+	}
+	return interactive, liveJobs, nil
 }
 
 func sessionName(s liveSession) string {
@@ -193,12 +238,15 @@ func resumeFlags(args []string) []string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
-		case a == "--resume" || a == "-r":
+		case a == "--resume" || a == "-r" || a == "--session-id" || a == "--from-pr" || a == "--teleport":
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++
 			}
 			prev = ""
-		case a == "--continue" || a == "-c" || strings.HasPrefix(a, "--resume="):
+		case a == "--continue" || a == "-c" || a == "--fork-session" ||
+			strings.HasPrefix(a, "--resume=") || strings.HasPrefix(a, "-r=") ||
+			strings.HasPrefix(a, "--session-id=") || strings.HasPrefix(a, "--from-pr=") ||
+			strings.HasPrefix(a, "--teleport=") || strings.HasPrefix(a, "--fork-session="):
 			prev = ""
 		case strings.HasPrefix(a, "-"):
 			out = append(out, a)
@@ -287,7 +335,7 @@ func labelOf(p savedPeer) string {
 }
 
 func collectPeers() ([]savedPeer, error) {
-	live, err := liveSessions()
+	live, _, err := liveSessions()
 	if err != nil {
 		return nil, err
 	}
@@ -517,16 +565,28 @@ func restorePeers(w io.Writer, rec savedRecord, dry bool) ([]startedPeer, error)
 	if err != nil {
 		return nil, err
 	}
-	live, err := liveSessions()
+	live, jobs, err := liveSessions()
 	if err != nil {
 		return nil, err
 	}
 	running := map[string]bool{}
 	named := map[string]string{} // name held by a live session here -> its conversation
 	for _, s := range live {
-		running[s.ID] = true
+		if s.ID != "" {
+			running[s.ID] = true
+		}
 		if n := sessionName(s); n != "" {
 			named[n] = s.ID
+		}
+	}
+	for _, j := range jobs {
+		if j.ID != "" {
+			running[j.ID] = true
+		}
+		if n := mcp.ReadState(j.PID).Claimed; n != "" {
+			if _, ok := named[n]; !ok || j.ID != "" {
+				named[n] = j.ID
+			}
 		}
 	}
 	var started []startedPeer
