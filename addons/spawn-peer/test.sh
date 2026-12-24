@@ -7,7 +7,10 @@
 set -u
 ADDON=${1:-$(cd "$(dirname "$0")" && pwd)/spawn-peer}
 REALCP3=$(command -v cp3)
-T=$(mktemp -d /tmp/sp.XXXXXX)
+T=$(mktemp -d /tmp/sp.XXXXXX) || exit 1
+# Every tmux call below reaches the private server only through TMUX_TMPDIR=$T: an
+# empty or odd T would point them, kill-server included, at the user's live server.
+case $T in /tmp/sp.??????) [ -d "$T" ] || exit 1 ;; *) echo "test.sh: bad temp dir [$T]" >&2; exit 1 ;; esac
 for v in $(env | grep -oE '^(CLAUDE_PEERS|CP3|NATS)[A-Z_]*'); do unset "$v"; done
 unset TMUX XDG_CONFIG_HOME CLAUDE_ARGS CODEX_ARGS OPENCODE_MODEL
 export HOME=$T/home TMUX_TMPDIR=$T SHELL=/bin/sh   # sh reads no rc file, so the pane keeps this PATH and finds the stand-ins
