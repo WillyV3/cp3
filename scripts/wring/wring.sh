@@ -4,6 +4,7 @@
 # Always runs a private broker on 127.0.0.1 with a temp HOME, never the fleet.
 set -uo pipefail
 SC=$1 BIN=$2 P=$3
+BIN_REAL=$(readlink -f "$BIN" 2>/dev/null || printf '%s\n' "$BIN")
 HERE=$(cd "$(dirname "$0")" && pwd)
 H=$(mktemp -d "${TMPDIR:-/tmp}/wring.$SC.$(basename "$BIN").XXXX")
 URL=nats://127.0.0.1:$P PURL=nats://127.0.0.1:$((P + 1))
@@ -12,14 +13,24 @@ say() { echo "[$(date +%H:%M:%S)] $SC $(basename "$BIN"): $*"; }
 cp3() { "${E[@]}" NATS_URL=$URL "$BIN" "$@"; }
 holder() { cp3 peers 2>/dev/null | awk '$1=="astrobot"{print $3}'; }
 roster() { cp3 peers 2>/dev/null | awk '$1 ~ /^astrobot/ {print $1 "@" $3}' | LC_ALL=C sort | tr '\n' ' '; echo; } # sorted: the broker's order is not the point
-serve() { "${E[@]}" "$BIN" serve -port "$P" -data "$H/store" >>"$H/serve.log" 2>&1 & SRV=$!; for _ in $(seq 50); do cp3 peers >/dev/null 2>&1 && return; sleep 0.2; done; say "broker did not start"; exit 1; }
+serve() {
+	"${E[@]}" "$BIN" serve -port "$P" -data "$H/store" >>"$H/serve.log" 2>&1 & SRV=$!
+	for _ in $(seq 50); do
+		if command -v ss >/dev/null 2>&1; then
+			ss -ltnH "sport = :$P" 2>/dev/null | grep -q . || { sleep 0.2; continue; }
+		fi
+		cp3 peers >/dev/null 2>&1 && return
+		sleep 0.2
+	done
+	say "broker did not start"; exit 1
+}
 # peer <machine> <url>: a cp3 mcp with its own parent process, as under Claude.
 peer() {
 	local d=$H/$1/astrobot; mkdir -p "$d"
 	[ "$1" = omarchy ] && echo astrobot >"$d/.claude-peers-agent"
 	local fifo; fifo=$(mktemp -u "$H/in.XXXX"); mkfifo "$fifo" # opened read-write: stdin that never ends
 	local sock; sock=$(mktemp -u "${XDG_RUNTIME_DIR:-/run/user/$UID}/sxw.XXXXXX") # a unix socket path must be short
-	SOCKS="${SOCKS:-} $sock"
+	printf '%s\n' "$sock" >>"$H/socks"
 	/usr/bin/python3 -I "$HERE/sink.py" "$sock" "$H/$1.shown" "$H" >/dev/null 2>&1 &
 	sleep 0.3
 	mkdir -p "$H/$1/home/.config"; ln -sfn "$H/.config/cp3" "$H/$1/home/.config/cp3" # the broker's token; everything else is the machine's own
@@ -32,7 +43,83 @@ peer() {
 	pgrep -P "$w" -x "$(basename "${PEERBIN:-$BIN}")"
 }
 registers() { timeout 6 "${E[@]}" NATS_URL=$URL "$BIN" watch 2>/dev/null | awk '$2=="register" && $3=="astrobot"' | grep -o '"machine":"[a-z]*"\|"why":"[a-z]*"' | sort | uniq -c | tr -s ' \n' ' '; }
-cleanup() { kill ${HP:-} ${TP:-} ${SRV:-} ${PROXY:-} 2>/dev/null; pkill -f "$H" 2>/dev/null; rm -f ${SOCKS:-}; }
+cleanup() {
+	local p pid exe cwd home_env s alive
+	local -a pids=()
+	for pid in ${HP:-} ${TP:-} ${TMPP:-} ${SRV:-} ${PROXY:-}; do
+		pids+=("$pid")
+	done
+	if command -v ss >/dev/null 2>&1; then
+		while IFS= read -r pid; do
+			[ -n "$pid" ] || continue
+			exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
+			exe=${exe% (deleted)}
+			if [ "$exe" = "$BIN_REAL" ] || [ "$exe" = "$BIN" ]; then
+				pids+=("$pid")
+			fi
+		done < <(ss -ltnp "sport = :$P" 2>/dev/null | awk -v addr="127.0.0.1:$P" '
+			$4 == addr {
+				while (match($0, /pid=[0-9]+/)) {
+					print substr($0, RSTART + 4, RLENGTH - 4)
+					$0 = substr($0, RSTART + RLENGTH)
+				}
+			}')
+	fi
+	for p in /proc/[0-9]*; do
+		[ -O "$p" ] || continue
+		pid=${p#/proc/}
+		[ "$pid" = "$$" ] && continue
+		exe=$(readlink "$p/exe" 2>/dev/null) || continue
+		exe=${exe% (deleted)}
+		case $exe in
+			"$BIN_REAL"|"$BIN"|"$H"/*) ;;
+			*) continue ;;
+		esac
+		cwd=$(readlink "$p/cwd" 2>/dev/null) || cwd=""
+		case $cwd in
+			"$H"|"$H"/*) pids+=("$pid"); continue ;;
+		esac
+		if [ -r "$p/environ" ]; then
+			home_env=$(tr '\0' '\n' <"$p/environ" 2>/dev/null | grep -m1 '^HOME=' || true)
+			case $home_env in
+				"HOME=$H"|"HOME=$H"/*) pids+=("$pid") ;;
+			esac
+		fi
+	done
+	if [ "${#pids[@]}" -gt 0 ]; then
+		kill -CONT "${pids[@]}" 2>/dev/null || true
+		kill "${pids[@]}" 2>/dev/null || true
+	fi
+	pkill -f "$H" 2>/dev/null || true
+	if [ -f "$H/socks" ]; then
+		while IFS= read -r s; do
+			[ -n "$s" ] || continue
+			pkill -f "sink.py $s" 2>/dev/null || true
+			rm -f "$s"
+		done <"$H/socks"
+	fi
+	if [ "${#pids[@]}" -gt 0 ]; then
+		for _ in $(seq 20); do
+			alive=0
+			for pid in "${pids[@]}"; do
+				if kill -0 "$pid" 2>/dev/null; then alive=1; break; fi
+			done
+			[ "$alive" = 0 ] && break
+			sleep 0.1
+		done
+		for pid in "${pids[@]}"; do
+			kill -0 "$pid" 2>/dev/null && kill -9 "$pid" 2>/dev/null || true
+		done
+		for _ in $(seq 5); do
+			alive=0
+			for pid in "${pids[@]}"; do
+				if kill -0 "$pid" 2>/dev/null; then alive=1; break; fi
+			done
+			[ "$alive" = 0 ] && break
+			sleep 0.1
+		done
+	fi
+}
 trap cleanup EXIT
 
 serve
@@ -176,7 +263,6 @@ state) # queued mail: the holder is asleep, then gone
 	esac
 	;;
 pipe) # stderr's reader is gone: a log line must not end the session, and its exit must free the name
-	serve
 	HP=$(PEERERR=dead peer omarchy "$URL")
 	say "RESULT stderr closed, 4s after start: pid [${HP:-none}] roster [$(roster)] (want a pid and astrobot@omarchy)"
 	[ -n "${HP:-}" ] && kill "$HP"; sleep 2
