@@ -49,13 +49,17 @@ var launcherPath = os.Executable
 var errNoSessions = errors.New("no live Claude session found; the existing record (if any) is untouched")
 
 // liveSession is one ~/.claude/sessions/<pid>.json whose process is alive.
+// When an interactive session has parked its conversation into a live
+// background job, ID is the job's sessionId and JobPID is the job's pid;
+// PID, Cwd and Tmux remain the front end's.
 // ponytail: that directory is an undocumented Claude Code internal. If a
 // Claude release renames these keys, save finds nothing and says so.
 type liveSession struct {
-	PID  int
-	ID   string
-	Cwd  string
-	Tmux string
+	PID    int
+	JobPID int
+	ID     string
+	Cwd    string
+	Tmux   string
 }
 
 func pidAlive(pid int) bool {
@@ -68,28 +72,61 @@ func liveSessions() ([]liveSession, error) {
 		return nil, err
 	}
 	files, _ := filepath.Glob(filepath.Join(home, ".claude", "sessions", "*.json"))
-	var out []liveSession
+	type rawSession struct {
+		PID         int    `json:"pid"`
+		SessionID   string `json:"sessionId"`
+		Cwd         string `json:"cwd"`
+		Kind        string `json:"kind"`
+		Tmux        string `json:"tmux"`
+		ParkedJobID string `json:"parkedJobId"`
+		JobID       string `json:"jobId"`
+	}
+	var interactive []rawSession
+	jobs := map[string]rawSession{}
 	for _, f := range files {
 		b, err := os.ReadFile(f)
 		if err != nil {
 			continue
 		}
-		var s struct {
-			PID       int    `json:"pid"`
-			SessionID string `json:"sessionId"`
-			Cwd       string `json:"cwd"`
-			Kind      string `json:"kind"`
-			Tmux      string `json:"tmux"`
-		}
+		var s rawSession
 		if json.Unmarshal(b, &s) != nil || !pidAlive(s.PID) {
 			continue
 		}
-		if s.Kind != "" && s.Kind != "interactive" {
-			continue
+		if s.JobID != "" {
+			jobs[s.JobID] = s
 		}
-		out = append(out, liveSession{s.PID, s.SessionID, s.Cwd, s.Tmux})
+		if s.Kind == "" || s.Kind == "interactive" {
+			interactive = append(interactive, s)
+		}
+	}
+	var out []liveSession
+	for _, s := range interactive {
+		ls := liveSession{PID: s.PID, ID: s.SessionID, Cwd: s.Cwd, Tmux: s.Tmux}
+		if s.ParkedJobID != "" {
+			if job, ok := jobs[s.ParkedJobID]; ok && job.PID != s.PID {
+				if job.SessionID != "" {
+					ls.ID = job.SessionID
+				}
+				ls.JobPID = job.PID
+			}
+		}
+		out = append(out, ls)
 	}
 	return out, nil
+}
+
+func sessionName(s liveSession) string {
+	if s.JobPID == 0 {
+		return mcp.ReadState(s.PID).Claimed
+	}
+	if n := mcp.ReadState(s.JobPID).Claimed; n != "" {
+		return n
+	}
+	st := mcp.ReadState(s.PID)
+	if st.Claimed != "" {
+		return st.Claimed
+	}
+	return st.Wanted
 }
 
 // argvOf returns a process's arguments minus argv[0].
@@ -239,7 +276,7 @@ func collectPeers() ([]savedPeer, error) {
 		if err != nil {
 			continue // it ended while we were looking
 		}
-		p := savedPeer{Name: mcp.ReadState(s.PID).Claimed, ID: s.ID, Cwd: s.Cwd, Flags: resumeFlags(argv)}
+		p := savedPeer{Name: sessionName(s), ID: s.ID, Cwd: s.Cwd, Flags: resumeFlags(argv)}
 		if p.Flags == nil {
 			p.Flags = []string{}
 		}
@@ -464,7 +501,7 @@ func restorePeers(w io.Writer, rec savedRecord, dry bool) ([]startedPeer, error)
 	named := map[string]string{} // name held by a live session here -> its conversation
 	for _, s := range live {
 		running[s.ID] = true
-		if n := mcp.ReadState(s.PID).Claimed; n != "" {
+		if n := sessionName(s); n != "" {
 			named[n] = s.ID
 		}
 	}

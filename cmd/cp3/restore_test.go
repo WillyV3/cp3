@@ -92,27 +92,52 @@ func (e testEnv) transcript(t *testing.T, id string) {
 	}
 }
 
-func (e testEnv) sessionFile(t *testing.T, pid int, id, cwd, tmuxField string) {
+func (e testEnv) sessionFileRaw(t *testing.T, pid int, m map[string]any) {
 	t.Helper()
 	d := filepath.Join(e.home, ".claude", "sessions")
 	os.MkdirAll(d, 0o755)
-	m := map[string]any{"pid": pid, "sessionId": id, "cwd": cwd, "kind": "interactive"}
-	if tmuxField != "" {
-		m["tmux"] = tmuxField
-	}
 	b, _ := json.Marshal(m)
 	if err := os.WriteFile(filepath.Join(d, strconv.Itoa(pid)+".json"), b, 0o644); err != nil {
 		t.Fatal(err)
 	}
 }
 
-func (e testEnv) stateFile(t *testing.T, pid int, name string) {
+func (e testEnv) sessionFile(t *testing.T, pid int, id, cwd, tmuxField string) {
+	t.Helper()
+	m := map[string]any{"pid": pid, "sessionId": id, "cwd": cwd, "kind": "interactive"}
+	if tmuxField != "" {
+		m["tmux"] = tmuxField
+	}
+	e.sessionFileRaw(t, pid, m)
+}
+
+func (e testEnv) stateFileFull(t *testing.T, pid int, claimed, wanted string, mcpPID int) {
 	t.Helper()
 	d := filepath.Join(e.home, ".local", "share", "cp3", "by-claude-pid")
 	os.MkdirAll(d, 0o755)
-	if err := os.WriteFile(filepath.Join(d, strconv.Itoa(pid)), []byte(fmt.Sprintf(`{"claimed":%q}`, name)), 0o644); err != nil {
+	m := map[string]any{"claimed": claimed, "wanted": wanted}
+	if mcpPID != 0 {
+		m["mcpPid"] = mcpPID
+	}
+	b, _ := json.Marshal(m)
+	if err := os.WriteFile(filepath.Join(d, strconv.Itoa(pid)), b, 0o644); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func (e testEnv) stateFile(t *testing.T, pid int, name string) {
+	t.Helper()
+	e.stateFileFull(t, pid, name, "", 0)
+}
+
+func startFakeClaude(t *testing.T, argv ...string) int {
+	t.Helper()
+	cmd := exec.Command(liveBin, argv...)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cmd.Process.Kill(); cmd.Wait() })
+	return cmd.Process.Pid
 }
 
 // startLive runs the sleeping fake claude with argv in a new window (or a new
@@ -543,5 +568,159 @@ func TestSaveNamesWhatItCouldNotSave(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "NOT saved") || !strings.Contains(out.String(), "teammate") || strings.Contains(out.String(), "NOT saved, no Claude session file (agent-team teammates have none): alpha") {
 		t.Fatalf("save output:\n%s", out.String())
+	}
+}
+
+func TestSaveParkedWithLiveJob(t *testing.T) {
+	e := newEnv(t)
+	frontPID := startFakeClaude(t, "--chrome")
+	jobPID := os.Getpid()
+	cwd := "/work/front"
+
+	e.sessionFileRaw(t, frontPID, map[string]any{
+		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
+		"cwd": cwd, "parkedJobId": "a8607d75",
+	})
+	e.sessionFileRaw(t, jobPID, map[string]any{
+		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
+		"jobId": "a8607d75", "cwd": cwd,
+	})
+	e.stateFileFull(t, frontPID, "", "caretaker", 0)
+	e.stateFileFull(t, jobPID, "caretaker", "caretaker", jobPID)
+
+	var out bytes.Buffer
+	if err := runSave(&out); err != nil {
+		t.Fatal(err)
+	}
+	want := []savedPeer{{Name: "caretaker", ID: idBeta, Cwd: cwd, Flags: []string{"--chrome"}}}
+	if got := readRecord(t).Peers; !reflect.DeepEqual(got, want) {
+		t.Fatalf("peers:\n got %+v\nwant %+v", got, want)
+	}
+	if strings.Contains(out.String(), "NOT saved") {
+		t.Errorf("parked job name reported as unsaved:\n%s", out.String())
+	}
+
+	// Fallback order when job has not claimed: front Claimed, then front Wanted.
+	e.stateFileFull(t, jobPID, "", "", 0)
+	e.stateFileFull(t, frontPID, "front-claimed", "caretaker", 0)
+	out.Reset()
+	if err := runSave(&out); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRecord(t).Peers[0].Name; got != "front-claimed" {
+		t.Errorf("name with front claimed = %q, want front-claimed", got)
+	}
+
+	e.stateFileFull(t, frontPID, "", "caretaker", 0)
+	out.Reset()
+	if err := runSave(&out); err != nil {
+		t.Fatal(err)
+	}
+	if got := readRecord(t).Peers[0].Name; got != "caretaker" {
+		t.Errorf("name falling back to front wanted = %q, want caretaker", got)
+	}
+}
+
+func TestSaveParkedWithDeadJob(t *testing.T) {
+	e := newEnv(t)
+	frontPID := startFakeClaude(t, "--chrome")
+	dead := exec.Command("true")
+	dead.Run()
+	deadPID := dead.Process.Pid
+
+	e.sessionFileRaw(t, frontPID, map[string]any{
+		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
+		"cwd": "/work", "parkedJobId": "a8607d75",
+	})
+	e.sessionFileRaw(t, deadPID, map[string]any{
+		"pid": deadPID, "sessionId": idBeta, "kind": "bg",
+		"jobId": "a8607d75", "cwd": "/work",
+	})
+	e.stateFileFull(t, frontPID, "alpha", "alpha", 0)
+	e.stateFileFull(t, deadPID, "stale-job", "", 0)
+
+	var out bytes.Buffer
+	if err := runSave(&out); err != nil {
+		t.Fatal(err)
+	}
+	want := []savedPeer{{Name: "alpha", ID: idAlpha, Cwd: "/work", Flags: []string{"--chrome"}}}
+	if got := readRecord(t).Peers; !reflect.DeepEqual(got, want) {
+		t.Fatalf("peers:\n got %+v\nwant %+v", got, want)
+	}
+}
+
+func TestSaveNoParkedJobUnchanged(t *testing.T) {
+	e := newEnv(t)
+	pidNamed := startFakeClaude(t, "--chrome")
+	pidUnclaimed := startFakeClaude(t)
+	jobPID := os.Getpid()
+
+	e.sessionFile(t, pidNamed, idAlpha, "/work/a", "")
+	e.stateFileFull(t, pidNamed, "alpha", "alpha", 0)
+	e.sessionFile(t, pidUnclaimed, idFresh, "/work/b", "")
+	e.stateFileFull(t, pidUnclaimed, "", "wanted-only", 0)
+	// Unrelated live bg job must never be emitted on its own.
+	e.sessionFileRaw(t, jobPID, map[string]any{
+		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
+		"jobId": "orphan-job", "cwd": "/work/bg",
+	})
+
+	var out bytes.Buffer
+	if err := runSave(&out); err != nil {
+		t.Fatal(err)
+	}
+	got := readRecord(t).Peers
+	if len(got) != 2 {
+		t.Fatalf("got %d peers, want 2: %+v", len(got), got)
+	}
+	byID := map[string]savedPeer{}
+	for _, p := range got {
+		byID[p.ID] = p
+	}
+	if p := byID[idAlpha]; p.Name != "alpha" || p.Cwd != "/work/a" {
+		t.Errorf("named peer = %+v", p)
+	}
+	if p := byID[idFresh]; p.Name != "" || p.Cwd != "/work/b" {
+		t.Errorf("unclaimed unparked peer should keep empty name, got %+v", p)
+	}
+}
+
+func TestRestoreSkipsRunningParkedConversation(t *testing.T) {
+	e := newEnv(t)
+	cwd := t.TempDir()
+	e.transcript(t, idAlpha)
+	e.transcript(t, idBeta)
+	frontPID := startFakeClaude(t)
+	jobPID := os.Getpid()
+
+	e.sessionFileRaw(t, frontPID, map[string]any{
+		"pid": frontPID, "sessionId": idAlpha, "kind": "interactive",
+		"cwd": cwd, "parkedJobId": "a8607d75",
+	})
+	e.sessionFileRaw(t, jobPID, map[string]any{
+		"pid": jobPID, "sessionId": idBeta, "kind": "bg",
+		"jobId": "a8607d75", "cwd": cwd,
+	})
+	e.stateFileFull(t, frontPID, "", "caretaker", 0)
+	e.stateFileFull(t, jobPID, "caretaker", "caretaker", 0)
+
+	// Record saved while parked: same conversation ID must be skipped as already running.
+	writeTestRecord(t, savedPeer{Name: "caretaker", ID: idBeta, Cwd: cwd, Flags: []string{}, Session: "s1"})
+	text, started := restoreText(t, false)
+	if len(started) != 0 || !strings.Contains(text, "already running") || tmuxUp() {
+		t.Fatalf("want already-running skip and nothing launched:\n%s", text)
+	}
+	if ents, _ := os.ReadDir(e.out); len(ents) != 0 {
+		t.Fatalf("stand-in ran for already-running parked conversation: %v", ents)
+	}
+
+	// Older record with stale pre-park ID under the same name must also skip.
+	writeTestRecord(t, savedPeer{Name: "caretaker", ID: idAlpha, Cwd: cwd, Flags: []string{}, Session: "s1"})
+	text2, started2 := restoreText(t, false)
+	if len(started2) != 0 || !strings.Contains(text2, "another conversation") || tmuxUp() {
+		t.Fatalf("want another-conversation skip and nothing launched:\n%s", text2)
+	}
+	if ents, _ := os.ReadDir(e.out); len(ents) != 0 {
+		t.Fatalf("stand-in ran for older record of parked peer: %v", ents)
 	}
 }
