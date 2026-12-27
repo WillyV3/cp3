@@ -317,7 +317,7 @@ func TestNewServerStartsUnnamedWhileParked(t *testing.T) {
 	t.Run("resumed state", func(t *testing.T) {
 		t.Setenv("HOME", t.TempDir())
 		c := newTestClient(t)
-		prev := &server{parentPID: 4248, me: "astrobot", configured: "astrobot"}
+		prev := &server{parentPID: 4248, me: "worker", configured: "worker"}
 		prev.writeState()
 		dir := t.TempDir() + "/other-dir"
 		if err := mkdir(dir); err != nil {
@@ -330,8 +330,8 @@ func TestNewServerStartsUnnamedWhileParked(t *testing.T) {
 		if s.me != "" {
 			t.Errorf("parked restart claimed %q, want empty", s.me)
 		}
-		if s.configured != "astrobot" {
-			t.Errorf("configured = %q, want astrobot", s.configured)
+		if s.configured != "worker" {
+			t.Errorf("configured = %q, want worker", s.configured)
 		}
 		list, err := c.Peers(context.Background())
 		if err != nil {
