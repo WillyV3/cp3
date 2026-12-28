@@ -110,6 +110,9 @@ export ROLL_TMUX="-L pre2e -f /dev/null"
 export NATS_URL="nats://127.0.0.2:${PORT}"
 export ROLL_CP3="$H/bin/cp3"
 export PATH="$H/bin:$PATH"
+# The pre-fix script calls bare python3: a shim earlier on a Claude session's PATH
+# would make it refuse at step 1 and hide the bug the negative control is for.
+ln -sf /usr/bin/python3 "$H/bin/python3"
 export CLAUDE_CODE_MESSAGING_SOCKET="$H/inbox.sock"
 
 # Hard safety guard: refuse to touch peer-roll.sh or stand-ins unless fully isolated.
@@ -620,7 +623,7 @@ if git -C "$REPO_ROOT" rev-parse --verify '20aa167^{commit}' >/dev/null 2>&1; th
     diff -u <(printf '%s\n' "$before_old_p1") <(printf '%s\n' "$after_old_p1") || true
   fi
 
-  if [ "$wrong_pane_hit" -eq 1 ] || [ "$rc2b" -ne 0 ]; then
+  if [ "$wrong_pane_hit" -eq 1 ]; then
     pass_case "Case 2b (20aa167 negative control): bug reproduced — wrong_pane_hit=${wrong_pane_hit} old_script_rc=${rc2b}"
   else
     fail_case "Case 2b (20aa167 negative control): old script unexpectedly succeeded without touching active pane"
