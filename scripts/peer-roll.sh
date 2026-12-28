@@ -88,7 +88,7 @@ if [ "${PEER_ROLL_LIB:-0}" != "1" ]; then
     echo "step 1 [preflight]: REFUSED — cp3 binary not found on PATH" >&2
     exit 1
   fi
-  for dep in jq tmux ps awk python3; do
+  for dep in jq tmux ps awk /usr/bin/python3; do
     if ! command -v "$dep" >/dev/null 2>&1; then
       echo "step 1 [preflight]: REFUSED — required tool '$dep' not found on PATH" >&2
       exit 1
@@ -423,7 +423,7 @@ proc_env_val() {
 # Exits 0 iff the box is empty or contains only a dim/grey placeholder
 # suggestion; otherwise prints up to 60 chars of the unsent text and exits 1.
 check_prompt_box_empty() {
-  python3 -c '
+  /usr/bin/python3 -I -c '
 import re, sys
 
 raw = sys.stdin.buffer.read().decode("utf-8", "replace")
