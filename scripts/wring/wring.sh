@@ -11,8 +11,8 @@ URL=nats://127.0.0.1:$P PURL=nats://127.0.0.1:$((P + 1))
 E=(env -i PATH=/usr/bin:/bin HOME="$H")
 say() { echo "[$(date +%H:%M:%S)] $SC $(basename "$BIN"): $*"; }
 cp3() { "${E[@]}" NATS_URL=$URL "$BIN" "$@"; }
-holder() { cp3 peers 2>/dev/null | awk '$1=="astrobot"{print $3}'; }
-roster() { cp3 peers 2>/dev/null | awk '$1 ~ /^astrobot/ {print $1 "@" $3}' | LC_ALL=C sort | tr '\n' ' '; echo; } # sorted: the broker's order is not the point
+holder() { cp3 peers 2>/dev/null | awk '$1=="worker"{print $3}'; }
+roster() { cp3 peers 2>/dev/null | awk '$1 ~ /^worker/ {print $1 "@" $3}' | LC_ALL=C sort | tr '\n' ' '; echo; } # sorted: the broker's order is not the point
 serve() {
 	"${E[@]}" "$BIN" serve -port "$P" -data "$H/store" >>"$H/serve.log" 2>&1 & SRV=$!
 	for _ in $(seq 50); do
@@ -26,8 +26,8 @@ serve() {
 }
 # peer <machine> <url>: a cp3 mcp with its own parent process, as under Claude.
 peer() {
-	local d=$H/$1/astrobot; mkdir -p "$d"
-	[ "$1" = omarchy ] && echo astrobot >"$d/.claude-peers-agent"
+	local d=$H/$1/worker; mkdir -p "$d"
+	[ "$1" = omarchy ] && echo worker >"$d/.claude-peers-agent"
 	local fifo; fifo=$(mktemp -u "$H/in.XXXX"); mkfifo "$fifo" # opened read-write: stdin that never ends
 	local sock; sock=$(mktemp -u "${XDG_RUNTIME_DIR:-/run/user/$UID}/sxw.XXXXXX") # a unix socket path must be short
 	printf '%s\n' "$sock" >>"$H/socks"
@@ -42,7 +42,7 @@ peer() {
 	sleep 4
 	pgrep -P "$w" -x "$(basename "${PEERBIN:-$BIN}")"
 }
-registers() { timeout 6 "${E[@]}" NATS_URL=$URL "$BIN" watch 2>/dev/null | awk '$2=="register" && $3=="astrobot"' | grep -o '"machine":"[a-z]*"\|"why":"[a-z]*"' | sort | uniq -c | tr -s ' \n' ' '; }
+registers() { timeout 6 "${E[@]}" NATS_URL=$URL "$BIN" watch 2>/dev/null | awk '$2=="register" && $3=="worker"' | grep -o '"machine":"[a-z]*"\|"why":"[a-z]*"' | sort | uniq -c | tr -s ' \n' ' '; }
 cleanup() {
 	local p pid exe cwd home_env s alive
 	local -a pids=()
@@ -139,13 +139,13 @@ link) # the incident: the twin's link freezes and thaws; the holder never sleeps
 		touch "$H/freeze"; sleep "$f"; rm -f "$H/freeze"
 		for _ in $(seq 35); do sleep 1; [ "$(holder)" = mac ] && break; done
 		h=$(holder); [ "$h" = mac ] && thefts=$((thefts + 1))
-		say "cycle $i: link frozen ${f}s, then astrobot is held by [${h:-nobody}]  ($(roster))"
+		say "cycle $i: link frozen ${f}s, then worker is held by [${h:-nobody}]  ($(roster))"
 		if [ "$h" != omarchy ]; then # put the name back so every cycle starts the same
 			kill "$TP" 2>/dev/null; for _ in $(seq 60); do [ "$(holder)" = omarchy ] && break; sleep 1; done
 			TP=$(peer mac "$PURL"); say "  reset: $(roster)"
 		fi
 	done
-	say "RESULT thefts from a live holder: $thefts of ${CYCLES:-8} cycles; registers of astrobot: $(registers)"
+	say "RESULT thefts from a live holder: $thefts of ${CYCLES:-8} cycles; registers of worker: $(registers)"
 	;;
 flick) # a link that drops for just under ten seconds: one read times out, the next request gets through
 	/usr/bin/python3 -I "$HERE/proxy.py" $((P + 1)) "$P" "$H/freeze" & PROXY=$!
@@ -159,12 +159,12 @@ flick) # a link that drops for just under ten seconds: one read times out, the n
 		for _ in $(seq 16); do sleep 1; [ "$(holder)" = mac ] && break; done
 		h=$(holder)
 		if [ "$h" != omarchy ]; then
-			thefts=$((thefts + 1)); say "cycle $i: STOLEN, astrobot is held by [${h:-nobody}]  ($(roster))"
+			thefts=$((thefts + 1)); say "cycle $i: STOLEN, worker is held by [${h:-nobody}]  ($(roster))"
 			kill "$TP" 2>/dev/null; for _ in $(seq 60); do [ "$(holder)" = omarchy ] && break; sleep 1; done
 			TP=$(peer mac "$PURL"); say "  reset: $(roster)"
 		fi
 	done
-	say "RESULT thefts from a live holder: $thefts of ${CYCLES:-20} cycles; registers of astrobot: $(registers)"
+	say "RESULT thefts from a live holder: $thefts of ${CYCLES:-20} cycles; registers of worker: $(registers)"
 	;;
 reload) # the holder's binary is replaced under it, again and again, with a twin waiting for its name
 	A=${RELOAD_A:?set RELOAD_A and RELOAD_B to two cp3 builds with different versions} B=${RELOAD_B:?set RELOAD_A and RELOAD_B}
@@ -178,7 +178,7 @@ reload) # the holder's binary is replaced under it, again and again, with a twin
 	install_bin() { cp "$1" "$H/bin/cp3.new" && mv "$H/bin/cp3.new" "$H/bin/cp3"; }
 	ver() { cp3 peers --json 2>/dev/null | /usr/bin/python3 -I -c 'import json,sys
 for p in json.load(sys.stdin):
-    if p["name"]=="astrobot": print(p.get("machine","")+" "+p.get("version",""))'; }
+    if p["name"]=="worker": print(p.get("machine","")+" "+p.get("version",""))'; }
 	ask() { printf '{"jsonrpc":"2.0","id":%s,"method":"tools/list"}\n' "$1" >"$H/omarchy.in"; }
 	answers() { grep -c "\"id\":$1[,}]" "$H/omarchy.out"; }
 	wait_ver() { for _ in $(seq "${2:-45}"); do [ "$(ver)" = "omarchy $1" ] && return 0; sleep 1; done; return 1; }
@@ -190,7 +190,7 @@ for p in json.load(sys.stdin):
 		ask "$i"                                   # a request just before the swap
 		install_bin "$new"
 		( sleep $((RANDOM % 22)); ask $((1000 + i)) ) & j1=$!   # a request somewhere inside the reload window
-		( sleep $((RANDOM % 22)); cp3 send --from tester --to astrobot "mail-$i-end" >/dev/null 2>&1 ) & j2=$!
+		( sleep $((RANDOM % 22)); cp3 send --from tester --to worker "mail-$i-end" >/dev/null 2>&1 ) & j2=$!
 		if wait_ver "$want"; then :; else fail=$((fail + 1)); say "cycle $i: NO RELOAD, version [$(ver)]"; fi
 		wait "$j1" "$j2"
 		kill -0 "$HP" 2>/dev/null || { fail=$((fail + 1)); say "cycle $i: holder pid $HP is gone"; break; }
@@ -225,53 +225,53 @@ for p in json.load(sys.stdin):
 	wait_ver "$want" 60 && say "RESULT broker back: reloaded to [$(ver)], roster [$(roster)]" || say "RESULT broker back but NO RELOAD: [$(ver)] roster [$(roster)]"
 
 	ev=$(timeout 6 "${E[@]}" NATS_URL=$URL "$BIN" watch 2>/dev/null)
-	say "RESULT events for astrobot: registers by mac $(echo "$ev" | awk '$2=="register" && $3=="astrobot"' | grep -c '"machine":"mac"'), deregisters $(echo "$ev" | awk '$2=="deregister" && $3=="astrobot"' | wc -l), reload lines in the holder's log $(grep -c 'reloading into' "$H/omarchy.log")"
+	say "RESULT events for worker: registers by mac $(echo "$ev" | awk '$2=="register" && $3=="worker"' | grep -c '"machine":"mac"'), deregisters $(echo "$ev" | awk '$2=="deregister" && $3=="worker"' | wc -l), reload lines in the holder's log $(grep -c 'reloading into' "$H/omarchy.log")"
 	;;
 sleep) # a holder asleep past the presence TTL keeps its name; the twin waits
 	HP=$(peer omarchy "$URL"); TP=$(peer mac "$URL")
 	say "start: $(roster)"
 	kill -STOP "$HP"; sleep 75
-	say "RESULT holder asleep 75s: $(roster) (want astrobot-mac@mac only: the name is on nobody's roster line, and not the twin's)"
+	say "RESULT holder asleep 75s: $(roster) (want worker-mac@mac only: the name is on nobody's roster line, and not the twin's)"
 	kill -CONT "$HP"; sleep 35
-	say "RESULT holder awake 35s: $(roster) (want astrobot@omarchy astrobot-mac@mac)"
-	say "RESULT registers of astrobot: $(registers) (want omarchy only)"
+	say "RESULT holder awake 35s: $(roster) (want worker@omarchy worker-mac@mac)"
+	say "RESULT registers of worker: $(registers) (want omarchy only)"
 	grep -h "lapsed\|NAME LOST\|reclaimed" "$H"/omarchy/home/.local/share/cp3/mcp.log "$H"/mac/home/.local/share/cp3/mcp.log 2>/dev/null | cut -c1-150 | sed 's/^/    log: /'
 	;;
 kill) # a holder killed outright: its own machine replaces it at once, another machine waits
 	HP=$(peer omarchy "$URL"); TP=$(peer mac "$URL")
 	say "start: $(roster)"
 	kill -9 "$HP"; sleep 50
-	say "RESULT holder killed 50s ago: $(roster) (want astrobot-mac@mac only: the twin cannot know)"
+	say "RESULT holder killed 50s ago: $(roster) (want worker-mac@mac only: the twin cannot know)"
 	t0=$(date +%s); HP=$(peer omarchy "$URL")
-	say "RESULT new session on the holder's machine, $(( $(date +%s) - t0 ))s after launch: $(roster) (want astrobot@omarchy astrobot-mac@mac)"
+	say "RESULT new session on the holder's machine, $(( $(date +%s) - t0 ))s after launch: $(roster) (want worker@omarchy worker-mac@mac)"
 	kill -9 "$HP"; HP=$(peer omarchy "$URL")
-	say "RESULT killed and relaunched at once (old presence still live): $(roster) (want astrobot@omarchy astrobot-mac@mac)"
-	say "RESULT registers of astrobot: $(registers) (want omarchy only)"
+	say "RESULT killed and relaunched at once (old presence still live): $(roster) (want worker@omarchy worker-mac@mac)"
+	say "RESULT registers of worker: $(registers) (want omarchy only)"
 	;;
 state) # queued mail: the holder is asleep, then gone
 	HP=$(peer omarchy "$URL")
 	kill -STOP "$HP"; sleep 3
-	say "RESULT send to a sleeping holder:"; cp3 send -from tester -to astrobot hello 2>&1 | cut -c1-260 | sed 's/^/    /'
+	say "RESULT send to a sleeping holder:"; cp3 send -from tester -to worker hello 2>&1 | cut -c1-260 | sed 's/^/    /'
 	kill -CONT "$HP"; sleep 2; kill "$HP"; sleep 3
-	say "RESULT send after the holder exited:"; cp3 send -from tester -to astrobot hello 2>&1 | cut -c1-260 | sed 's/^/    /'
+	say "RESULT send after the holder exited:"; cp3 send -from tester -to worker hello 2>&1 | cut -c1-260 | sed 's/^/    /'
 	tail -3 "$H/omarchy/home/.local/share/cp3/mcp.log" | cut -c1-200 | sed 's/^/    log: /'
 	mkdir -p "$H/mac/home/.config"; ln -sfn "$H/.config/cp3" "$H/mac/home/.config/cp3"
 	HP=$(peer omarchy "$URL"); kill -9 "$HP"; sleep 35
-	say "RESULT holder killed, presence lapsed: [$(roster)]; a claim from another machine: $("${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent astrobot -session s-x 2>&1 | head -1 | cut -c1-90)"
-	TMPP=$(peer omarchy "$URL"); say "RESULT release of a live name: $(cp3 release astrobot 2>&1 | cut -c1-90)"; kill -9 "$TMPP"; sleep 35
-	cp3 release astrobot
-	after=$(timeout 3 "${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent astrobot -session s-x 2>&1 | head -1 || true)
+	say "RESULT holder killed, presence lapsed: [$(roster)]; a claim from another machine: $("${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent worker -session s-x 2>&1 | head -1 | cut -c1-90)"
+	TMPP=$(peer omarchy "$URL"); say "RESULT release of a live name: $(cp3 release worker 2>&1 | cut -c1-90)"; kill -9 "$TMPP"; sleep 35
+	cp3 release worker
+	after=$(timeout 3 "${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent worker -session s-x 2>&1 | head -1 || true)
 	case $after in
-		"registered astrobot"|"registered astrobot "*) say "RESULT after release: $after" ;;
-		*) say "RESULT after release: FAILED (want registered astrobot, got [${after:-empty}])"; exit 1 ;;
+		"registered worker"|"registered worker "*) say "RESULT after release: $after" ;;
+		*) say "RESULT after release: FAILED (want registered worker, got [${after:-empty}])"; exit 1 ;;
 	esac
 	;;
 pipe) # stderr's reader is gone: a log line must not end the session, and its exit must free the name
 	HP=$(PEERERR=dead peer omarchy "$URL")
-	say "RESULT stderr closed, 4s after start: pid [${HP:-none}] roster [$(roster)] (want a pid and astrobot@omarchy)"
+	say "RESULT stderr closed, 4s after start: pid [${HP:-none}] roster [$(roster)] (want a pid and worker@omarchy)"
 	[ -n "${HP:-}" ] && kill "$HP"; sleep 2
 	mkdir -p "$H/mac/home/.config"; ln -sfn "$H/.config/cp3" "$H/mac/home/.config/cp3"
-	say "RESULT after SIGTERM: roster [$(roster)]; a claim from another machine: $(timeout 3 "${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent astrobot -session s-x 2>&1 | head -1 | cut -c1-80) (want registered)"
+	say "RESULT after SIGTERM: roster [$(roster)]; a claim from another machine: $(timeout 3 "${E[@]}" HOME="$H/mac/home" NATS_URL=$URL "$BIN" register -agent worker -session s-x 2>&1 | head -1 | cut -c1-80) (want registered)"
 	tail -2 "$H/omarchy/home/.local/share/cp3/mcp.log" | cut -c1-160 | sed 's/^/    log: /'
 	;;
 down) # a power cut: holder and broker die together, every session starts before the broker is back, nobody types /mcp
@@ -284,8 +284,8 @@ down) # a power cut: holder and broker die together, every session starts before
 	ask 1 initialize; ask 2 tools/list; sleep 2
 	say "RESULT answers while down: $(grep -c '"id":[12][,}]' "$H/omarchy.out") of 2 (want 2)"
 	sleep 20; serve; sleep 15
-	say "RESULT broker up 15s: roster [$(roster)] (want astrobot@omarchy astrobot-mac@mac), same pids: $(kill -0 "$HP" 2>/dev/null && kill -0 "$TP" 2>/dev/null && echo yes || echo NO)"
-	cp3 send --from tester --to astrobot down-mail >/dev/null 2>&1; sleep 3
+	say "RESULT broker up 15s: roster [$(roster)] (want worker@omarchy worker-mac@mac), same pids: $(kill -0 "$HP" 2>/dev/null && kill -0 "$TP" 2>/dev/null && echo yes || echo NO)"
+	cp3 send --from tester --to worker down-mail >/dev/null 2>&1; sleep 3
 	say "RESULT mail after joining: shown $(grep -c down-mail "$H/omarchy.shown" 2>/dev/null) time(s) (want 1)"
 	;;
 bounce) # the broker goes away and comes back with both sessions alive
@@ -294,9 +294,9 @@ bounce) # the broker goes away and comes back with both sessions alive
 	bad=0
 	for down in 8 8 8 45 45 45; do
 		kill "$SRV"; wait "$SRV" 2>/dev/null; sleep "$down"; serve; sleep 45
-		r=$(roster); [ "$r" = "astrobot-mac@mac astrobot@omarchy " ] || bad=$((bad + 1))
+		r=$(roster); [ "$r" = "worker-mac@mac worker@omarchy " ] || bad=$((bad + 1))
 		say "broker down ${down}s, 45s later: $r"
 	done
-	say "RESULT rounds that did not end as astrobot@omarchy + astrobot-mac@mac: $bad of 6; registers: $(registers)"
+	say "RESULT rounds that did not end as worker@omarchy + worker-mac@mac: $bad of 6; registers: $(registers)"
 	;;
 esac
