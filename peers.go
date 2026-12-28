@@ -140,20 +140,51 @@ type Client struct {
 // (a .creds file) and a token — the single place auth is resolved so every
 // binary authenticates the same way. Token resolution: NATS_TOKEN env, then the
 // file named by NATS_TOKEN_FILE, then ~/.config/cp3/token. The file paths keep
-// the secret out of argv, JSON config, and dotfile-synced shell rc.
+// the secret out of argv, JSON config, and dotfile-synced shell rc, and are
+// re-read on every reconnect so a broker token rotation does not require
+// restarting clients.
 func ConnectFromEnv() (*Client, error) {
 	url := URLFromEnv()
-	token := os.Getenv("NATS_TOKEN")
-	if token == "" {
-		if path := os.Getenv("NATS_TOKEN_FILE"); path != "" {
-			if b, err := os.ReadFile(path); err == nil {
-				token = strings.TrimSpace(string(b))
-			}
-		} else {
-			token = strings.TrimSpace(readConfigFile("token"))
+	creds := os.Getenv("NATS_CREDS")
+	if token := os.Getenv("NATS_TOKEN"); token != "" {
+		return Connect(url, creds, token)
+	}
+	path := os.Getenv("NATS_TOKEN_FILE")
+	if path == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			path = filepath.Join(home, ".config", "cp3", "token")
 		}
 	}
-	return Connect(url, os.Getenv("NATS_CREDS"), token)
+	if path != "" {
+		if initial := readTokenFile(path); initial != "" {
+			return connect(url, creds, "", tokenFileHandler(path, initial))
+		}
+	}
+	return Connect(url, creds, "")
+}
+
+func readTokenFile(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+// tokenFileHandler returns a TokenHandler that re-reads path on each connect
+// or reconnect, falling back to the last good value if the file cannot be read
+// or is temporarily empty.
+func tokenFileHandler(path, initial string) nats.AuthTokenHandler {
+	var mu sync.Mutex
+	last := initial
+	return func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		if tok := readTokenFile(path); tok != "" {
+			last = tok
+		}
+		return last
+	}
 }
 
 // OnReconnect registers f to run each time the underlying NATS connection is
@@ -210,17 +241,26 @@ func readConfigFile(name string) string {
 // Connect dials NATS. creds is a path to a .creds file and token is a plain auth
 // token; either may be "" (empty both = no auth). creds wins if both are set.
 func Connect(url, creds, token string) (*Client, error) {
+	return connect(url, creds, token, nil)
+}
+
+func connect(url, creds, token string, tokenHandler nats.AuthTokenHandler) (*Client, error) {
 	// Reconnect forever with backoff so a NATS blip doesn't drop an agent off
-	// the network (matches the v1 broker's resilience). Deliberately NOT
+	// the network (matches the v1 broker's resilience). IgnoreAuthErrorAbort
+	// keeps reconnects retrying across a broker token rotation instead of
+	// closing the connection after two auth errors. Deliberately NOT
 	// RetryOnFailedConnect: the INITIAL connect must fail fast on a bad token/URL
 	// so misconfig surfaces immediately instead of retrying silently.
 	opts := []nats.Option{
 		nats.MaxReconnects(-1),
 		nats.ReconnectWait(2 * time.Second),
+		nats.IgnoreAuthErrorAbort(),
 	}
 	switch {
 	case creds != "":
 		opts = append(opts, nats.UserCredentials(creds))
+	case tokenHandler != nil:
+		opts = append(opts, nats.TokenHandler(tokenHandler))
 	case token != "":
 		opts = append(opts, nats.Token(token))
 	}
