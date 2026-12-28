@@ -16,13 +16,7 @@ set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
-if [ -z "${NATS_BIN:-}" ]; then
-	if [ -x /tmp/claude-1000/s/530112365483/scratchpad/rot/nats-server ]; then
-		NATS_BIN=/tmp/claude-1000/s/530112365483/scratchpad/rot/nats-server
-	else
-		NATS_BIN=$(command -v nats-server 2>/dev/null || true)
-	fi
-fi
+NATS_BIN=${NATS_BIN:-$(command -v nats-server 2>/dev/null || true)}
 
 if [ -z "$NATS_BIN" ] || [ ! -x "$NATS_BIN" ]; then
 	echo "ERROR: nats-server binary not found or not executable (set NATS_BIN)" >&2
