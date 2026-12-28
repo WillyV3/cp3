@@ -120,6 +120,10 @@ cleanup() {
 		done
 	fi
 }
+# cleanup kills listeners on $P that run $BIN: never start on a port someone else holds (the proxy port too).
+for port in "$P" "$((P + 1))"; do
+	if command -v ss >/dev/null 2>&1 && ss -ltnH "sport = :$port" 2>/dev/null | grep -q .; then say "port $port is already in use: pick a free one"; rm -rf "$H"; exit 1; fi
+done
 trap cleanup EXIT
 
 serve
