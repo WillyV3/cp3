@@ -7,7 +7,7 @@
 #
 # Safety:
 # - Never touches ~/.config/cp3/*, ~/.config/nats-server.conf, ~/.local/bin/cp3,
-#   100.109.211.128, or 127.0.0.1:4222.
+#   the fleet broker, or 127.0.0.1:4222.
 # - Binds on 127.0.0.2:<free-high-port> so internal/boot/boot.go's localhost
 #   auto-serve check ("127.0.0.1" / "localhost") can never spawn `cp3 serve`
 #   on :4222 during auth-error paths.
