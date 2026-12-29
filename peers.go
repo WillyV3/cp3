@@ -607,7 +607,7 @@ var bootID = sync.OnceValue(func() string {
 // answer, and the claim fails with it. The write is conditional too. A free
 // name is created, and p's own record is updated at the revision that was
 // read, so a claim can never land on top of a record it has not seen. Both
-// used to be a blind Put, and a Mac waking from sleep took "astrobot" from
+// used to be a blind Put, and a Mac waking from sleep took "coordinator" from
 // the session that held it.
 //
 // Presence says who is awake; the name is held by a lease that outlives it.
@@ -683,9 +683,9 @@ func (c *Client) Claim(ctx context.Context, p Peer) (_ *Peer, err error) {
 
 // ClaimWithFallback claims p.Agent, falling back when another live session
 // holds it. Same machine but a different runtime (claude next to pi in one
-// dir) gets the runtime as the suffix: "astrobot" taken -> "astrobot-pi",
+// dir) gets the runtime as the suffix: "coordinator" taken -> "coordinator-pi",
 // because the runtime says WHAT the twin is. Otherwise the fallback is a
-// machine-qualified name: "astrobot" taken -> "astrobot-macbook1". That is
+// machine-qualified name: "coordinator" taken -> "coordinator-macbook1". That is
 // deterministic and says WHERE the twin lives (the usual cause: the same
 // synced project dir open on two machines). If even that is taken (same dir
 // twice on one machine), a short session tag breaks the tie. Returns the Peer

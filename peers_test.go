@@ -656,7 +656,7 @@ func TestQueuedNote(t *testing.T) {
 	if _, err := c.Claim(ctx, Peer{Agent: "oauth", Machine: "Mac", Session: "s-1"}); err != nil {
 		t.Fatal(err)
 	}
-	st, err := c.Send(ctx, Message{From: "astrobot", To: "oauth", Content: "ping"})
+	st, err := c.Send(ctx, Message{From: "coordinator", To: "oauth", Content: "ping"})
 	if err != nil || st != Queued {
 		t.Fatalf("send: %v, %v; want queued", st, err)
 	}

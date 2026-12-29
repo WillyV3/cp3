@@ -30,15 +30,15 @@ func (k *blindKV) Get(ctx context.Context, key string) (jetstream.KeyValueEntry,
 	return k.KeyValue.Get(ctx, key)
 }
 
-// The astrobot swap of 2026-12-04: omarchy held "astrobot" and was
+// The coordinator swap of 2026-12-04: omarchy held "coordinator" and was
 // heartbeating; the Mac woke from sleep, its read of the name failed, and its
 // claim wrote over omarchy's record. A claim may only take a name it has seen
 // to be free, and the write itself must refuse a name that is held.
 func TestClaimNeverOverwritesALiveHolder(t *testing.T) {
 	s := runServer(t)
 	ctx := context.Background()
-	holder := Peer{Agent: "astrobot", Machine: "omarchy", Session: "s-omarchy"}
-	twin := Peer{Agent: "astrobot", Machine: "Mac", Session: "s-mac"}
+	holder := Peer{Agent: "coordinator", Machine: "omarchy", Session: "s-omarchy"}
+	twin := Peer{Agent: "coordinator", Machine: "Mac", Session: "s-mac"}
 
 	for name, tc := range map[string]struct {
 		err       error
@@ -83,11 +83,11 @@ func TestClaimTakesAFreeName(t *testing.T) {
 	if _, err := c.js.UpdateKeyValue(ctx, jetstream.KeyValueConfig{Bucket: leaseKV, TTL: time.Second}); err != nil {
 		t.Fatal(err)
 	}
-	first := Peer{Agent: "astrobot", Machine: "omarchy", Session: "s-1", Host: "h-omarchy"}
-	second := Peer{Agent: "astrobot", Machine: "Mac", Session: "s-2", Host: "h-mac"}
+	first := Peer{Agent: "coordinator", Machine: "omarchy", Session: "s-1", Host: "h-omarchy"}
+	second := Peer{Agent: "coordinator", Machine: "Mac", Session: "s-2", Host: "h-mac"}
 	lapse := func() { // what the presence TTL does to a holder that stopped heartbeating
 		t.Helper()
-		if err := c.kv.Delete(ctx, "astrobot"); err != nil {
+		if err := c.kv.Delete(ctx, "coordinator"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -112,20 +112,20 @@ func TestClaimTakesAFreeName(t *testing.T) {
 
 	lapse()
 	waitFor(t, "the lease to run out", func() bool {
-		_, err := c.leases.Get(ctx, "astrobot")
+		_, err := c.leases.Get(ctx, "coordinator")
 		return errors.Is(err, jetstream.ErrKeyNotFound)
 	})
 	if _, err := c.Claim(ctx, second); err != nil {
 		t.Fatalf("after the lease ran out: %v", err)
 	}
 
-	if err := c.Deregister(ctx, "astrobot"); err != nil {
+	if err := c.Deregister(ctx, "coordinator"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := c.Claim(ctx, first); err != nil {
 		t.Fatalf("after a release: %v", err)
 	}
-	if err := c.Heartbeat(ctx, "astrobot", first.Session, "", ""); err != nil {
+	if err := c.Heartbeat(ctx, "coordinator", first.Session, "", ""); err != nil {
 		t.Fatalf("heartbeat after claiming a released name: %v", err)
 	}
 }
@@ -138,12 +138,12 @@ func TestADeadHolderIsReplacedOnlyFromItsOwnMachine(t *testing.T) {
 	s := runServer(t)
 	c := newClient(t, s)
 	ctx := context.Background()
-	killed := Peer{Agent: "astrobot", Session: "s-old", Host: "h-omarchy", PID: noSuchPID}
+	killed := Peer{Agent: "coordinator", Session: "s-old", Host: "h-omarchy", PID: noSuchPID}
 	if _, err := c.Claim(ctx, killed); err != nil {
 		t.Fatal(err)
 	}
 
-	elsewhere := Peer{Agent: "astrobot", Session: "s-far", Host: "h-mac"}
+	elsewhere := Peer{Agent: "coordinator", Session: "s-far", Host: "h-mac"}
 	if _, err := c.Claim(ctx, elsewhere); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("from another machine: want ErrNameTaken, got %v", err)
 	}
@@ -155,23 +155,23 @@ func TestADeadHolderIsReplacedOnlyFromItsOwnMachine(t *testing.T) {
 		t.Fatalf("a live holder on this machine: want ErrNameTaken, got %v", err)
 	}
 
-	restarted := Peer{Agent: "astrobot", Session: "s-new", Host: "h-omarchy"}
+	restarted := Peer{Agent: "coordinator", Session: "s-new", Host: "h-omarchy"}
 	if _, err := c.Claim(ctx, restarted); err != nil {
 		t.Fatalf("from the dead holder's machine: %v", err)
 	}
-	if err := c.Heartbeat(ctx, "astrobot", killed.Session, "", ""); !errors.Is(err, ErrNameLost) {
+	if err := c.Heartbeat(ctx, "coordinator", killed.Session, "", ""); !errors.Is(err, ErrNameLost) {
 		t.Fatalf("the replaced session's heartbeat: want ErrNameLost, got %v", err)
 	}
-	if err := c.Heartbeat(ctx, "astrobot", restarted.Session, "", "working"); err != nil {
+	if err := c.Heartbeat(ctx, "coordinator", restarted.Session, "", "working"); err != nil {
 		t.Fatal(err)
 	}
 	list, err := c.Peers(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	i := slices.IndexFunc(list, func(p Peer) bool { return p.Agent == "astrobot" })
+	i := slices.IndexFunc(list, func(p Peer) bool { return p.Agent == "coordinator" })
 	if i < 0 || list[i].Session != restarted.Session || list[i].State != "working" {
-		t.Fatalf("roster has %+v, want astrobot held by s-new, working", list)
+		t.Fatalf("roster has %+v, want coordinator held by s-new, working", list)
 	}
 }
 
@@ -211,14 +211,14 @@ func TestAFailedClaimLeavesNoLease(t *testing.T) {
 	s := runServer(t)
 	old, c := newClient(t, s), newClient(t, s)
 	ctx := context.Background()
-	if err := old.Register(ctx, Peer{Agent: "astrobot", Machine: "Mac", Session: "s-old"}); err != nil { // presence only, as 0.7.0 writes it
+	if err := old.Register(ctx, Peer{Agent: "coordinator", Machine: "Mac", Session: "s-old"}); err != nil { // presence only, as 0.7.0 writes it
 		t.Fatal(err)
 	}
 	c.kv = &blindKV{KeyValue: c.kv, err: jetstream.ErrKeyNotFound, blind: 1} // the read that raced the old client's write
-	if _, err := c.Claim(ctx, Peer{Agent: "astrobot", Machine: "omarchy", Session: "s-new"}); !errors.Is(err, ErrNameTaken) {
+	if _, err := c.Claim(ctx, Peer{Agent: "coordinator", Machine: "omarchy", Session: "s-new"}); !errors.Is(err, ErrNameTaken) {
 		t.Fatalf("want ErrNameTaken, got %v", err)
 	}
-	if e, err := c.leases.Get(ctx, "astrobot"); !errors.Is(err, jetstream.ErrKeyNotFound) {
+	if e, err := c.leases.Get(ctx, "coordinator"); !errors.Is(err, jetstream.ErrKeyNotFound) {
 		t.Fatalf("the failed claim left a lease behind: %s (err %v)", e.Value(), err)
 	}
 }
@@ -245,17 +245,17 @@ func TestASessionWithNoIDMatchesNoLease(t *testing.T) {
 func TestAHeartbeatRestoresALostLease(t *testing.T) {
 	c := newClient(t, runServer(t))
 	ctx := context.Background()
-	if _, err := c.Claim(ctx, Peer{Agent: "astrobot", Machine: "Mac", Session: "s-1"}); err != nil {
+	if _, err := c.Claim(ctx, Peer{Agent: "coordinator", Machine: "Mac", Session: "s-1"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.leases.Delete(ctx, "astrobot"); err != nil {
+	if err := c.leases.Delete(ctx, "coordinator"); err != nil {
 		t.Fatal(err)
 	}
-	if err := c.Heartbeat(ctx, "astrobot", "s-1", "", ""); err != nil {
+	if err := c.Heartbeat(ctx, "coordinator", "s-1", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	var h Peer
-	if e, err := c.leases.Get(ctx, "astrobot"); err != nil || json.Unmarshal(e.Value(), &h) != nil || h.Session != "s-1" {
+	if e, err := c.leases.Get(ctx, "coordinator"); err != nil || json.Unmarshal(e.Value(), &h) != nil || h.Session != "s-1" {
 		t.Fatalf("after a heartbeat the lease is not s-1's again: %+v (err %v)", h, err)
 	}
 }
@@ -279,7 +279,7 @@ func TestClaimOfAFreeNameHasOneWinner(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				<-start
-				_, errs[i] = c.Claim(ctx, Peer{Agent: "astrobot", Machine: "m", Session: "s-" + string(rune('a'+i))})
+				_, errs[i] = c.Claim(ctx, Peer{Agent: "coordinator", Machine: "m", Session: "s-" + string(rune('a'+i))})
 			}()
 		}
 		close(start)
@@ -296,7 +296,7 @@ func TestClaimOfAFreeNameHasOneWinner(t *testing.T) {
 		if won != 1 {
 			t.Fatalf("round %d: %d sessions claimed the same free name", round, won)
 		}
-		if err := clients[0].Deregister(ctx, "astrobot"); err != nil {
+		if err := clients[0].Deregister(ctx, "coordinator"); err != nil {
 			t.Fatal(err)
 		}
 	}

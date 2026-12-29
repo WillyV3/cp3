@@ -163,7 +163,7 @@ func heartbeatOrDie(ctx context.Context, c *peers.Client, agent, session string)
 // reapable reports whether an inbox can be deleted without losing anything.
 // Three conditions, all required: nobody attached (Waiting==0), nothing
 // undelivered (Pending==0 — deleting a consumer discards its backlog, and
-// inbox-sontara-web sat on a real message for 307h), and quiet longer than
+// inbox-webapp sat on a real message for 307h), and quiet longer than
 // the age cutoff. Teardown is TTL-shaped on purpose: a durable inbox
 // outliving its session IS the offline-delivery feature, so exit-time
 // cleanup would delete the product.

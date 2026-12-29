@@ -268,7 +268,7 @@ func newServer(ctx context.Context, c *peers.Client, t *transport, e sessionEnv)
 			// reconnects — same claude pid), take it back. Without this, an
 			// MCP restart re-reads the dir file, and in syncthing-shared dirs
 			// that file may name a DIFFERENT machine's agent — the root of the
-			// astrobot/sontara-mobile involuntary-rename incident.
+			// coordinator/mobile-app involuntary-rename incident.
 			s.configured = st.Wanted
 			prev := st.Claimed
 			if prev == "" {

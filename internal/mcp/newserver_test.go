@@ -59,21 +59,21 @@ func TestNewServerIdentity(t *testing.T) {
 		}
 	})
 
-	t.Run("session state beats the directory (the astrobot rename bug)", func(t *testing.T) {
+	t.Run("session state beats the directory (the coordinator rename bug)", func(t *testing.T) {
 		home := t.TempDir()
 		t.Setenv("HOME", home)
 		c := newTestClient(t)
-		// A previous process for THIS claude pid claimed "astrobot"...
-		prev := &server{parentPID: 777, me: "astrobot", configured: "astrobot"}
+		// A previous process for THIS claude pid claimed "coordinator"...
+		prev := &server{parentPID: 777, me: "coordinator", configured: "coordinator"}
 		prev.writeState()
 		// ...while the (syncthing-shared) directory now says something else.
-		dir := t.TempDir() + "/sontara-mobile"
+		dir := t.TempDir() + "/mobile-app"
 		if err := mkdir(dir); err != nil {
 			t.Fatal(err)
 		}
 		s, _ := newServer(context.Background(), c, &transport{out: &bytes.Buffer{}}, envFor(dir, 777))
-		if s.me != "astrobot" {
-			t.Errorf("continuity lost: got %q, want astrobot — the directory must not rename a live session", s.me)
+		if s.me != "coordinator" {
+			t.Errorf("continuity lost: got %q, want coordinator — the directory must not rename a live session", s.me)
 		}
 	})
 
@@ -101,25 +101,25 @@ func TestNewServerIdentity(t *testing.T) {
 	})
 }
 
-// The astrobot fossil record, reproduced and fixed: N tmux teammates spawned
+// The coordinator fossil record, reproduced and fixed: N tmux teammates spawned
 // into the SAME project dir all inherit the same .claude-peers-agent marker.
 // Without team-name resolution this collides N ways and leaves fallback
-// suffixes (astrobot-s-14, -18, -20... 11 of them, still in the graveyard on
+// suffixes (coordinator-s-14, -18, -20... 11 of them, still in the graveyard on
 // the live fleet). A detected teammate must claim its OWN team-assigned name
 // instead of ever touching the shared marker.
 func TestNewServerPrefersTeammateNameOverSharedDirMarker(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	c := newTestClient(t)
-	dir := t.TempDir() + "/astrobot"
+	dir := t.TempDir() + "/coordinator"
 	if err := mkdir(dir); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(dir+"/.claude-peers-agent", []byte("astrobot\n"), 0o644); err != nil {
+	if err := os.WriteFile(dir+"/.claude-peers-agent", []byte("coordinator\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// The lead already claimed the shared marker name, exactly as it would
 	// have by the time a teammate spawns.
-	if err := c.Register(context.Background(), peers.Peer{Agent: "astrobot", Machine: "testbox", Cwd: dir, Session: "lead-session"}); err != nil {
+	if err := c.Register(context.Background(), peers.Peer{Agent: "coordinator", Machine: "testbox", Cwd: dir, Session: "lead-session"}); err != nil {
 		t.Fatal(err)
 	}
 	writeTeamConfig(t, "pipeline-overhaul", [2]string{"graph-agent", "%134"})

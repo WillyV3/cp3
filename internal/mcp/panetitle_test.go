@@ -29,7 +29,7 @@ func TestHarvestTitle(t *testing.T) {
 		{"empty", "", agent, sess, ""},
 		{"marker only", "✳", agent, sess, ""},
 		{"marker and space", "✳   ", agent, sess, ""},
-		{"surrounding whitespace kept out", "  ✳  Plan email infrastructure  ", "stilgar", "sontara-sales",
+		{"surrounding whitespace kept out", "  ✳  Plan email infrastructure  ", "stilgar", "sales-app",
 			"Plan email infrastructure"},
 	} {
 		if got := harvestTitle(tc.raw, tc.agent, tc.sess); got != tc.want {
@@ -42,10 +42,10 @@ func TestHarvestTitle(t *testing.T) {
 // The documented ceiling: name-equality only. These are wrong-but-harmless and
 // exist so the limit is visible if someone tightens the matcher later.
 func TestHarvestTitleKnownEscapes(t *testing.T) {
-	if got := harvestTitle("✳ sontara-omarchy", "astrobot-omarchy", "sontara"); got != "sontara-omarchy" {
+	if got := harvestTitle("✳ webapp-omarchy", "coordinator-omarchy", "webapp"); got != "webapp-omarchy" {
 		t.Errorf("ceiling moved: got %q", got)
 	}
-	if got := harvestTitle("✳ impl", "astrobot", "sontara"); got != "impl" {
+	if got := harvestTitle("✳ impl", "coordinator", "webapp"); got != "impl" {
 		t.Errorf("ceiling moved: got %q", got)
 	}
 }

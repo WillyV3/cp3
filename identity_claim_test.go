@@ -59,34 +59,34 @@ func TestClaimWithFallback(t *testing.T) {
 	c := newClient(t, s)
 	ctx := context.Background()
 
-	first := Peer{Agent: "astrobot", Machine: "omarchy", Session: "sess-1"}
+	first := Peer{Agent: "coordinator", Machine: "omarchy", Session: "sess-1"}
 	got, err := c.ClaimWithFallback(ctx, first)
-	if err != nil || got.Agent != "astrobot" {
+	if err != nil || got.Agent != "coordinator" {
 		t.Fatalf("first claim: %q %v", got.Agent, err)
 	}
 
-	second := Peer{Agent: "astrobot", Machine: "macbook1", Session: "sess-2"}
+	second := Peer{Agent: "coordinator", Machine: "macbook1", Session: "sess-2"}
 	got, err = c.ClaimWithFallback(ctx, second)
-	if err != nil || got.Agent != "astrobot-macbook1" {
+	if err != nil || got.Agent != "coordinator-macbook1" {
 		t.Fatalf("cross-machine fallback: %q %v", got.Agent, err)
 	}
 
 	// Same machine as the base holder: machine suffix is still free, so the
 	// cascade uses it; a further claimant then needs the session tag.
-	third := Peer{Agent: "astrobot", Machine: "omarchy", Session: "zz99xyz"}
+	third := Peer{Agent: "coordinator", Machine: "omarchy", Session: "zz99xyz"}
 	got, err = c.ClaimWithFallback(ctx, third)
-	if err != nil || got.Agent != "astrobot-omarchy" {
+	if err != nil || got.Agent != "coordinator-omarchy" {
 		t.Fatalf("same-machine suffix: %q %v", got.Agent, err)
 	}
-	fourth := Peer{Agent: "astrobot", Machine: "omarchy", Session: "ab12cd"}
+	fourth := Peer{Agent: "coordinator", Machine: "omarchy", Session: "ab12cd"}
 	got, err = c.ClaimWithFallback(ctx, fourth)
-	if err != nil || got.Agent != "astrobot-ab12" {
+	if err != nil || got.Agent != "coordinator-ab12" {
 		t.Fatalf("session tie-break: %q %v", got.Agent, err)
 	}
 
 	// Re-claim by the SAME session is idempotent, not a collision.
 	got, err = c.ClaimWithFallback(ctx, first)
-	if err != nil || got.Agent != "astrobot" {
+	if err != nil || got.Agent != "coordinator" {
 		t.Fatalf("self re-claim: %q %v", got.Agent, err)
 	}
 }

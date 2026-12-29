@@ -22,7 +22,7 @@ const identityMarkerFile = ".cp3-peer-name"
 // deliberately-chosen name unrelated to the dir's basename). A cutover that
 // stops reading it would silently rename every one of those sessions back to
 // its dir-basename default the next time cp3 restarts there — exactly the
-// astrobot/sontara-mobile involuntary-rename class of incident this resolver
+// coordinator/mobile-app involuntary-rename class of incident this resolver
 // exists to prevent. One extra os.ReadFile is cheaper than that risk forever.
 const identityMarkerFileLegacy = ".claude-peers-agent"
 

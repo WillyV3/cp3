@@ -9,7 +9,7 @@ import (
 	peers "github.com/WillyV3/cp3"
 )
 
-// The row that justifies the union: sontara-web sat DOWN holding one real
+// The row that justifies the union: webapp sat DOWN holding one real
 // message. Presence alone cannot see it, and an intersection would drop it.
 func TestRosterJSONKeepsDownPeerHoldingMail(t *testing.T) {
 	now := time.Now()
@@ -18,7 +18,7 @@ func TestRosterJSONKeepsDownPeerHoldingMail(t *testing.T) {
 		[]peers.Peer{{Agent: "keeper", Machine: "omarchy", Cwd: "/p/cp3", Summary: "s", Runtime: "pi"}},
 		[]peers.ConsumerStatus{
 			{Name: "inbox-keeper", Pending: 0, LastDelivery: &last},
-			{Name: "inbox-sontara-web", Pending: 1},
+			{Name: "inbox-webapp", Pending: 1},
 			{Name: "inbox-dead", Pending: 0}, // graveyard: no mail, must not appear
 			{Name: "not-an-inbox", Pending: 9},
 		},
@@ -33,7 +33,7 @@ func TestRosterJSONKeepsDownPeerHoldingMail(t *testing.T) {
 	if got[0].LastMailSecs == nil || *got[0].LastMailSecs != 90 {
 		t.Errorf("last_mail_secs: want 90, got %v", got[0].LastMailSecs)
 	}
-	if got[1].Name != "sontara-web" || got[1].Up || got[1].Pending != 1 {
+	if got[1].Name != "webapp" || got[1].Up || got[1].Pending != 1 {
 		t.Errorf("down-with-mail row wrong: %+v", got[1])
 	}
 }
@@ -43,12 +43,12 @@ func TestRosterJSONKeepsDownPeerHoldingMail(t *testing.T) {
 func TestRosterJSONKeepsFallbackClaimNames(t *testing.T) {
 	got := rosterJSON(
 		[]peers.Peer{
-			{Agent: "astrobot", Cwd: "/a"},
-			{Agent: "astrobot-omarchy", Cwd: "/a"},
+			{Agent: "coordinator", Cwd: "/a"},
+			{Agent: "coordinator-omarchy", Cwd: "/a"},
 		},
 		nil, time.Now(),
 	)
-	if len(got) != 2 || got[0].Name != "astrobot" || got[1].Name != "astrobot-omarchy" {
+	if len(got) != 2 || got[0].Name != "coordinator" || got[1].Name != "coordinator-omarchy" {
 		t.Fatalf("both claim names must survive: %+v", got)
 	}
 }

@@ -76,17 +76,17 @@ func TestStatusLine(t *testing.T) {
 func TestStatusLineTeamMultiplicityIsNotAlarming(t *testing.T) {
 	t.Setenv("NO_COLOR", "1")
 	list := []peers.Peer{
-		{Agent: "astrobot", Cwd: "/w", Session: "s-0"},
-		{Agent: "astrobot-s1", Cwd: "/w", Session: "s-1"},
-		{Agent: "astrobot-s2", Cwd: "/w", Session: "s-2"},
-		{Agent: "astrobot-s3", Cwd: "/w", Session: "s-3"},
+		{Agent: "coordinator", Cwd: "/w", Session: "s-0"},
+		{Agent: "coordinator-s1", Cwd: "/w", Session: "s-1"},
+		{Agent: "coordinator-s2", Cwd: "/w", Session: "s-2"},
+		{Agent: "coordinator-s3", Cwd: "/w", Session: "s-3"},
 	}
-	for i, claimed := range []string{"astrobot-s1", "astrobot-s2", "astrobot-s3"} {
-		got := statusLine("astrobot", claimed, "s-"+claimed[len(claimed)-1:], "/w", "", list, 0, nil)
+	for i, claimed := range []string{"coordinator-s1", "coordinator-s2", "coordinator-s3"} {
+		got := statusLine("coordinator", claimed, "s-"+claimed[len(claimed)-1:], "/w", "", list, 0, nil)
 		if strings.Contains(got, "⚠") {
 			t.Errorf("sibling %d (%s): warning glyph on expected multiplicity: %q", i, claimed, got)
 		}
-		if !strings.Contains(got, "prefers astrobot") {
+		if !strings.Contains(got, "prefers coordinator") {
 			t.Errorf("sibling %d (%s): lost the wanted-name info entirely: %q", i, claimed, got)
 		}
 	}
@@ -231,7 +231,7 @@ func newTestClient(t *testing.T, s *natsserver.Server) *peers.Client {
 	return c
 }
 
-// Reaping must never destroy undelivered mail — inbox-sontara-web held a real
+// Reaping must never destroy undelivered mail — inbox-webapp held a real
 // message for 307h, and a naive "delete stale consumers" would have eaten it.
 func TestReapable(t *testing.T) {
 	now := time.Now()

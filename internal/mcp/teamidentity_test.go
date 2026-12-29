@@ -114,19 +114,19 @@ func TestPreferTeammateName(t *testing.T) {
 	t.Setenv("TMUX_PANE", "%49")
 
 	for _, source := range []string{"flag", "env"} {
-		if name, got := preferTeammateName("astrobot", source); name != "astrobot" || got != source {
+		if name, got := preferTeammateName("coordinator", source); name != "coordinator" || got != source {
 			t.Errorf("source=%s: explicit identity overridden: got (%q, %q)", source, name, got)
 		}
 	}
 	for _, source := range []string{"file", "default"} {
-		name, got := preferTeammateName("astrobot", source)
+		name, got := preferTeammateName("coordinator", source)
 		if name != "ui" || got != "team" {
 			t.Errorf("source=%s: want (ui, team), got (%q, %q)", source, name, got)
 		}
 	}
 
 	t.Setenv("TMUX_PANE", "%999") // no match on this box
-	if name, got := preferTeammateName("astrobot", "file"); name != "astrobot" || got != "file" {
-		t.Errorf("no match: want passthrough (astrobot, file), got (%q, %q)", name, got)
+	if name, got := preferTeammateName("coordinator", "file"); name != "coordinator" || got != "file" {
+		t.Errorf("no match: want passthrough (coordinator, file), got (%q, %q)", name, got)
 	}
 }

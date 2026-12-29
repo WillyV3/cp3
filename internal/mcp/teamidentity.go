@@ -29,7 +29,7 @@ type teamConfig struct {
 // resolution (peers.ResolveIdentity) reads the SAME identity marker file
 // the lead already holds — confirmed live on this fleet, where a
 // single team spawning N teammates in one dir produced N collisions against
-// that one marker (11 dead inbox-astrobot-s-NN consumers are the fossil
+// that one marker (11 dead inbox-coordinator-s-NN consumers are the fossil
 // record). Claude Code already solved the naming problem when it spawned the
 // teammate — every member gets a distinct, deliberate name — and records
 // exactly the fact needed to find it: which tmux pane holds which name.

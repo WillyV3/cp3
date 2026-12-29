@@ -68,7 +68,7 @@ func paneState(raw string) string {
 //     which is strictly worse than empty for a reader that already has the name
 //     column.
 //
-// ponytail: name-equality only. "✳ sontara-omarchy" on session "sontara" and a
+// ponytail: name-equality only. "✳ webapp-omarchy" on session "webapp" and a
 // bare "✳ impl" still slip through — fuzzy matching would start rejecting real
 // summaries, and a wrong-but-plausible title is worse than a redundant one.
 func harvestTitle(raw, agent, tmuxSession string) string {
