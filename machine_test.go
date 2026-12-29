@@ -1,6 +1,8 @@
 package peers
 
 import (
+	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"runtime"
@@ -38,6 +40,55 @@ func TestSameMachine(t *testing.T) {
 	}
 	if SameMachine(h, "some-other-claimant") && h != "some-other-claimant" {
 		t.Error("a claimant naming another box got this box's aliases")
+	}
+	if SameMachine(me, "") || SameMachine("", me) {
+		t.Error("SameMachine matched a named machine against an empty one")
+	}
+}
+
+func TestResolveDarwinMachineFailsLoudlyAndPinsOnceResolved(t *testing.T) {
+	darwinMachineMu.Lock()
+	origFn, origVal, origWarn := darwinLocalHostName, darwinMachineVal, darwinMachineWarned
+	darwinMachineVal, darwinMachineWarned = "", false
+	darwinMachineMu.Unlock()
+	t.Cleanup(func() {
+		darwinMachineMu.Lock()
+		darwinLocalHostName, darwinMachineVal, darwinMachineWarned = origFn, origVal, origWarn
+		darwinMachineMu.Unlock()
+	})
+
+	// 1. Timeout / failure before any value is cached returns an error and "" (never os.Hostname).
+	calls := 0
+	darwinLocalHostName = func() (string, error) {
+		calls++
+		return "", context.DeadlineExceeded
+	}
+	got, err := resolveDarwinMachine()
+	if !errors.Is(err, context.DeadlineExceeded) || got != "" {
+		t.Fatalf("on scutil timeout want (\"\", DeadlineExceeded), got (%q, %v)", got, err)
+	}
+
+	// 2. Once scutil succeeds, the name is pinned in memory and later scutil timeouts cannot flip it.
+	darwinLocalHostName = func() (string, error) {
+		calls++
+		return "laptop-one", nil
+	}
+	got, err = resolveDarwinMachine()
+	if err != nil || got != "laptop-one" {
+		t.Fatalf("want (laptop-one, nil), got (%q, %v)", got, err)
+	}
+	darwinLocalHostName = func() (string, error) {
+		calls++
+		return "", context.DeadlineExceeded
+	}
+	for range 3 {
+		got, err = resolveDarwinMachine()
+		if err != nil || got != "laptop-one" {
+			t.Fatalf("pinned name drifted to (%q, %v)", got, err)
+		}
+	}
+	if calls != 2 {
+		t.Fatalf("scutil called %d times, want 2 (1 failed + 1 cached)", calls)
 	}
 }
 

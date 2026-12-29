@@ -76,3 +76,19 @@ func TestWritePeersMarksBehindWithoutShiftingDefaultColumns(t *testing.T) {
 		t.Fatalf("rosterJSON Behind wrong (sorted boss, keeper): %+v", rows)
 	}
 }
+
+func TestResolveSubscribeMachineNormalizesLocalAliases(t *testing.T) {
+	local := peers.Machine()
+	if local == "" {
+		t.Fatal("peers.Machine() empty")
+	}
+	if got, err := resolveSubscribeMachine(local+".local", ""); err != nil || got != local {
+		t.Fatalf("local .local alias: got (%q, %v), want (%q, nil)", got, err, local)
+	}
+	if got, err := resolveSubscribeMachine("", ""); err != nil || got != local {
+		t.Fatalf("empty flags: got (%q, %v), want (%q, nil)", got, err, local)
+	}
+	if got, err := resolveSubscribeMachine("foreign-host", ""); err != nil || got != "foreign-host" {
+		t.Fatalf("foreign host: got (%q, %v), want (foreign-host, nil)", got, err)
+	}
+}

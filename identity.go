@@ -2,11 +2,13 @@ package peers
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -87,21 +89,78 @@ func SanitizeName(s string) string {
 	return out
 }
 
-// Machine is this box's fleet name. On macOS os.Hostname follows the network:
-// one Mac reported "Mac" and "macbook1.local" in the same week and showed up
-// as two machines. LocalHostName is the name its owner set, and needs no sudo.
-func Machine() string {
-	if runtime.GOOS == "darwin" {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "scutil", "--get", "LocalHostName")
-		cmd.WaitDelay = time.Second
-		if b, err := cmd.Output(); err == nil {
-			if n := strings.TrimSpace(string(b)); n != "" {
-				return n
-			}
-		}
+var (
+	darwinLocalHostName = queryScutilLocalHostName
+	darwinMachineMu     sync.Mutex
+	darwinMachineVal    string
+	darwinMachineWarned bool
+)
+
+func scutilBinary() string {
+	const abs = "/usr/sbin/scutil"
+	if fi, err := os.Stat(abs); err == nil && !fi.IsDir() {
+		return abs
 	}
-	h, _ := os.Hostname()
-	return h
+	return "scutil"
+}
+
+func queryScutilLocalHostName() (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, scutilBinary(), "--get", "LocalHostName")
+	cmd.WaitDelay = time.Second
+	b, err := cmd.Output()
+	if err != nil {
+		return "", fmt.Errorf("scutil --get LocalHostName: %w", err)
+	}
+	n := strings.TrimSpace(string(b))
+	if n == "" {
+		return "", fmt.Errorf("scutil --get LocalHostName returned an empty name")
+	}
+	return n, nil
+}
+
+func resolveDarwinMachine() (string, error) {
+	darwinMachineMu.Lock()
+	defer darwinMachineMu.Unlock()
+	if darwinMachineVal != "" {
+		return darwinMachineVal, nil
+	}
+	n, err := darwinLocalHostName()
+	if err != nil {
+		if !darwinMachineWarned {
+			darwinMachineWarned = true
+			fmt.Fprintf(os.Stderr, "cp3: %v\n", err)
+		}
+		return "", err
+	}
+	darwinMachineVal = n
+	return n, nil
+}
+
+// ResolveMachine returns this box's canonical fleet name, or an error when it
+// cannot be read. On macOS os.Hostname follows DHCP/mDNS ("Mac" one hour,
+// "macbook1.local" the next) and split one laptop into two roster machines;
+// LocalHostName is pinned in process memory once read and never falls back to
+// os.Hostname on a timeout or failure.
+func ResolveMachine() (string, error) {
+	if runtime.GOOS == "darwin" {
+		return resolveDarwinMachine()
+	}
+	h, err := os.Hostname()
+	if err != nil {
+		return "", fmt.Errorf("hostname: %w", err)
+	}
+	if strings.TrimSpace(h) == "" {
+		return "", fmt.Errorf("hostname returned an empty name")
+	}
+	return h, nil
+}
+
+// Machine is ResolveMachine for read-only callers (statusline, doctor) that
+// degrade cleanly on "" rather than exiting. Registering callers use
+// ResolveMachine so a failed lookup fails fast instead of inventing a name.
+func Machine() string {
+	m, _ := ResolveMachine()
+	return m
 }

@@ -125,7 +125,13 @@ func Run(args []string) {
 	srv.thread = started.Thread.ID
 	srv.mu.Unlock()
 
-	host := peers.Machine()
+	host, err := peers.ResolveMachine()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "[cp3 codex] machine:", err)
+		stdin.Close()
+		cmd.Wait()
+		os.Exit(1)
+	}
 	cwd, _ := os.Getwd()
 	name, _ := peers.ResolveIdentity(cwd, *as)
 	if name == "" {
@@ -343,7 +349,11 @@ func runTUI(as string, srvArgs []string) {
 		fail("codex app-server did not come up at", remote, "\n"+string(b))
 	}
 
-	host := peers.Machine()
+	host, err := peers.ResolveMachine()
+	if err != nil {
+		stopSrv()
+		fail("machine:", err)
+	}
 	p := peers.Peer{Agent: name, Machine: host, Cwd: cwd, Session: fmt.Sprintf("codex-%d", os.Getpid()), Runtime: "codex"}
 	go func() {
 		err := bridge.Run(ctx, c, p, func(actual string, m peers.Message) error { return queue(ctx, remote, thread, actual, m) })

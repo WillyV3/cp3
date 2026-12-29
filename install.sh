@@ -30,6 +30,13 @@ install -m 0755 "$tmp/cp3" "$BIN_DIR/cp3.new"
 if [ -f "$BIN_DIR/cp3" ]; then cp -p "$BIN_DIR/cp3" "$BIN_DIR/cp3.prev"; fi
 mv "$BIN_DIR/cp3.new" "$BIN_DIR/cp3"
 
+SHARE_DIR="${CP3_SHARE_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/cp3}"
+if [ -f "$tmp/adapters/pi/peer.ts" ]; then
+  mkdir -p "$SHARE_DIR/adapters/pi"
+  install -m 0644 "$tmp/adapters/pi/peer.ts" "$SHARE_DIR/adapters/pi/peer.ts.new"
+  mv "$SHARE_DIR/adapters/pi/peer.ts.new" "$SHARE_DIR/adapters/pi/peer.ts"
+fi
+
 echo "cp3 $version installed to $BIN_DIR/cp3"
 case ":$PATH:" in *":$BIN_DIR:"*) ;; *) echo "note: add $BIN_DIR to your PATH" ;; esac
 echo "next: cp3 setup   (wires Claude Code MCP + statusline; a local network auto-starts on first use)"

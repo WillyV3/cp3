@@ -389,9 +389,18 @@ func Run() {
 	if ephemeralWhy != "" {
 		logf("ephemeral: %s — send and list only, no name, no presence", ephemeralWhy)
 	}
+	machine := os.Getenv("CLAUDE_PEERS_MACHINE")
+	if machine == "" {
+		m, err := peers.ResolveMachine()
+		if err != nil && ephemeralWhy == "" {
+			logf("machine: %v", err)
+			os.Exit(1)
+		}
+		machine = m
+	}
 	s, missed := newServer(ctx, c, newTransport(), sessionEnv{
 		cwd:       cwd,
-		machine:   env("CLAUDE_PEERS_MACHINE", hostname()),
+		machine:   machine,
 		session:   env("CLAUDE_SESSION_ID", newSession()),
 		asName:    asFlag(),
 		parentPID: parentPID,

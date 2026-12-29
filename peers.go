@@ -548,12 +548,16 @@ func SameMachine(recorded, claimant string) bool {
 	if recorded == claimant {
 		return true
 	}
-	if claimant != Machine() {
+	if recorded == "" || claimant == "" {
+		return false
+	}
+	me := Machine()
+	if me == "" || claimant != me {
 		return false // a claimant naming another box (tests, CLAUDE_PEERS_MACHINE) gets no aliases
 	}
 	h, _ := os.Hostname()
 	for _, alias := range []string{h, strings.TrimSuffix(h, ".local"), claimant + ".local"} {
-		if recorded == alias {
+		if alias != "" && recorded == alias {
 			return true
 		}
 	}

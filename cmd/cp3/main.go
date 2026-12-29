@@ -36,6 +36,31 @@ func connect() *peers.Client {
 	return c
 }
 
+func mustMachine() string {
+	m, err := peers.ResolveMachine()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "machine:", err)
+		os.Exit(1)
+	}
+	return m
+}
+
+// resolveSubscribeMachine picks subscribe's machine name. An older pi adapter
+// passes --machine os.hostname() ("macbook1.local" on macOS); when that alias
+// refers to this box, normalize to the canonical name so every runtime on one
+// laptop registers under one machine name.
+func resolveSubscribeMachine(flagVal, envVal string) (string, error) {
+	local, localErr := peers.ResolveMachine()
+	chosen := cmp.Or(flagVal, envVal)
+	if chosen == "" {
+		return local, localErr
+	}
+	if localErr == nil && local != "" && peers.SameMachine(chosen, local) {
+		return local, nil
+	}
+	return chosen, nil
+}
+
 var version = "dev" // set by goreleaser ldflags
 
 func main() {
@@ -247,9 +272,12 @@ func cmdSubscribe(args []string) {
 		fmt.Fprintln(os.Stderr, "subscribe: no identity — pass --agent, set CLAUDE_PEERS_AGENT, or run from a dir with a .cp3-peer-name file")
 		os.Exit(2)
 	}
-	if *machine == "" {
-		*machine = peers.Machine()
+	resolvedMachine, err := resolveSubscribeMachine(*machine, os.Getenv("CLAUDE_PEERS_MACHINE"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "subscribe:", err)
+		os.Exit(1)
 	}
+	*machine = resolvedMachine
 	if *cwd == "" {
 		*cwd, _ = os.Getwd()
 	}
@@ -572,7 +600,7 @@ func cmdWatch(args []string) {
 	if *as != "" {
 		// A long-lived consumer that registers presence is a consumer whose
 		// death is visible within one TTL — the anti-graveyard rule.
-		host := peers.Machine()
+		host := mustMachine()
 		cwd, _ := os.Getwd()
 		p := peers.Peer{Agent: *as, Machine: host, Cwd: cwd, Session: fmt.Sprintf("watch-%d", os.Getpid())}
 		claimOrExit(ctx, c, p, "watch")
@@ -632,6 +660,9 @@ func cmdRegister(args []string) {
 	if err := c.Setup(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "setup:", err)
 		os.Exit(1)
+	}
+	if *machine == "" {
+		*machine = mustMachine()
 	}
 	if *session == "" {
 		*session = fmt.Sprintf("reg-%d", os.Getpid()) // a name is kept by a session; this process is one
