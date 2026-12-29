@@ -38,6 +38,7 @@ cp3 run --as api             # launch claude under a chosen peer name
 cp3 save                     # record every live session (name, id, cwd, flags, tmux pane) before a restart
 cp3 restore [-n]             # start them again in their panes, each resuming its own conversation (-n: plan only)
 cp3 peers                    # who's online
+cp3 tui                      # live fleet roster, per-peer message threads + receipts, firehose, send/reply
 cp3 peers --wait api --timeout 45s   # block until a spawning peer registers (exit 0 = live)
 cp3 send --to frontend "does /api/v2/users paginate?"   # reports delivered / queued / NOT DELIVERED, and the message id
 cp3 status <id>              # how far that message got: no receipt yet, shown, or replied
