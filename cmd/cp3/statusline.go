@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"flag"
@@ -118,6 +119,9 @@ func statusLine(configured, claimed, session, cwd, machine string, list []peers.
 			// soft-yellow, no-glyph treatment as "with" below, which already
 			// treats legitimate co-location this way.
 			line += paint(on, cDim, " · prefers ") + paint(on, cYellow, configured)
+		}
+		if target := targetVersion(version, list); peerBehind(self.Version, target) {
+			line += paint(on, cDim, " · ") + paint(on, cYellow, fmt.Sprintf("cp3 %s → %s", cmp.Or(self.Version, "pre-0.6"), target))
 		}
 	}
 	if pending > 0 {

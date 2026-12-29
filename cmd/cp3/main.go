@@ -435,6 +435,7 @@ type rosterRow struct {
 	Title        string `json:"title,omitempty"`
 	State        string `json:"state,omitempty"`
 	Version      string `json:"version,omitempty"`
+	Behind       bool   `json:"behind,omitempty"`
 	LastMailSecs *int64 `json:"last_mail_secs,omitempty"`
 }
 
@@ -445,10 +446,12 @@ type rosterRow struct {
 // output would report pending=0 for every row that has one and no row at all
 // for the peers that matter.
 func rosterJSON(list []peers.Peer, cons []peers.ConsumerStatus, now time.Time) []rosterRow {
+	target := targetVersion(version, list)
 	rows := map[string]*rosterRow{}
 	for _, p := range list {
 		rows[p.Agent] = &rosterRow{
 			Name: p.Agent, Up: true, Machine: p.Machine, Cwd: p.Cwd, Runtime: p.Runtime, Summary: p.Summary, Title: p.Title, State: p.State, Version: p.Version,
+			Behind: peerBehind(p.Version, target),
 		}
 	}
 	for _, cs := range cons {
@@ -519,25 +522,37 @@ func cmdPeers(args []string) {
 		fmt.Println(string(out))
 		return
 	}
-	writePeers(os.Stdout, list, *verbose)
+	target := targetVersion(version, list)
+	writePeersTarget(os.Stdout, list, *verbose, target, stdoutIsTTY())
+	if b := behindTarget(list, target); b != "none" {
+		fmt.Fprintf(os.Stderr, "behind: %s\n", b)
+	}
 }
 
 // writePeers prints the roster table. verbose adds the cp3 build each peer
 // runs; a peer on a build too old to report one shows "-".
 func writePeers(out io.Writer, list []peers.Peer, verbose bool) {
+	writePeersTarget(out, list, verbose, targetVersion(version, list), false)
+}
+
+func writePeersTarget(out io.Writer, list []peers.Peer, verbose bool, target string, color bool) {
 	w := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
 	defer w.Flush()
-	row := func(p peers.Peer) {
+	row := func(p peers.Peer, header bool) {
 		// State goes after the columns scripts already read by position.
 		cols := []string{p.Agent, cmp.Or(p.Runtime, "-"), p.Machine, p.Cwd, cmp.Or(p.State, "-")}
 		if verbose {
-			cols = append(cols, cmp.Or(p.Version, "-"))
+			v := cmp.Or(p.Version, "-")
+			if !header && peerBehind(p.Version, target) {
+				v = paint(color, cYellow, v)
+			}
+			cols = append(cols, v)
 		}
 		fmt.Fprintln(w, strings.Join(cols, "\t"))
 	}
-	row(peers.Peer{Agent: "AGENT", Runtime: "RUNTIME", Machine: "MACHINE", Cwd: "CWD", State: "STATE", Version: "CP3"})
+	row(peers.Peer{Agent: "AGENT", Runtime: "RUNTIME", Machine: "MACHINE", Cwd: "CWD", State: "STATE", Version: "CP3"}, true)
 	for _, p := range list {
-		row(p)
+		row(p, false)
 	}
 }
 

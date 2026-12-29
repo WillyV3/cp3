@@ -169,18 +169,46 @@ func names(m map[string]int) string {
 	return strings.Join(parts, ", ")
 }
 
-// behind names every live session on an older cp3 than the newest one live:
-// those are the sessions a /mcp (or a restart) would bring up to date.
-func behind(roster []peers.Peer) string {
-	newest := ""
+// isReleaseVersion reports whether v starts with an ASCII digit ("0.8.3"),
+// excluding local developer builds ("dev") and unreported ("") rows.
+func isReleaseVersion(v string) bool {
+	return len(v) > 0 && v[0] >= '0' && v[0] <= '9'
+}
+
+// targetVersion is the newest release version across localVersion and the
+// roster. "" when only dev or unreported versions exist.
+func targetVersion(localVersion string, roster []peers.Peer) string {
+	best := ""
+	if isReleaseVersion(localVersion) {
+		best = localVersion
+	}
 	for _, p := range roster {
-		if versionLess(newest, p.Version) {
-			newest = p.Version
+		if isReleaseVersion(p.Version) && versionLess(best, p.Version) {
+			best = p.Version
 		}
 	}
+	return best
+}
+
+// peerBehind reports whether peerVersion is older than target. Local "dev"
+// builds are intentional and are not marked behind.
+func peerBehind(peerVersion, target string) bool {
+	if target == "" || peerVersion == "dev" {
+		return false
+	}
+	return versionLess(peerVersion, target)
+}
+
+// behind names every live session on an older cp3 than targetVersion(version, roster):
+// those are the sessions a /mcp (or a restart) would bring up to date.
+func behind(roster []peers.Peer) string {
+	return behindTarget(roster, targetVersion(version, roster))
+}
+
+func behindTarget(roster []peers.Peer, target string) string {
 	var old []string
 	for _, p := range roster {
-		if versionLess(p.Version, newest) {
+		if peerBehind(p.Version, target) {
 			old = append(old, fmt.Sprintf("%s (%s %s)", p.Agent, p.Machine, cmp.Or(p.Version, "pre-0.6")))
 		}
 	}
@@ -188,7 +216,7 @@ func behind(roster []peers.Peer) string {
 		return "none"
 	}
 	slices.Sort(old)
-	return fmt.Sprintf("%d on cp3 older than %s: %s", len(old), newest, strings.Join(old, ", "))
+	return fmt.Sprintf("%d on cp3 older than %s: %s", len(old), target, strings.Join(old, ", "))
 }
 
 // versionLess compares dotted release numbers; "" (a build too old to say) is

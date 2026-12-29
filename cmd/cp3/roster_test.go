@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,5 +50,29 @@ func TestRosterJSONKeepsFallbackClaimNames(t *testing.T) {
 	)
 	if len(got) != 2 || got[0].Name != "astrobot" || got[1].Name != "astrobot-omarchy" {
 		t.Fatalf("both claim names must survive: %+v", got)
+	}
+}
+
+func TestWritePeersMarksBehindWithoutShiftingDefaultColumns(t *testing.T) {
+	list := []peers.Peer{
+		{Agent: "keeper", Runtime: "claude", Machine: "omarchy", Cwd: "/p/cp3", State: "working", Version: "0.8.3"},
+		{Agent: "boss", Runtime: "pi", Machine: "macbook1", Cwd: "/p/boss", State: "-", Version: "0.8.0"},
+	}
+	var plain bytes.Buffer
+	writePeersTarget(&plain, list, false, "0.8.3", false)
+	for _, line := range strings.Split(strings.TrimSpace(plain.String()), "\n")[1:] {
+		f := strings.Fields(line)
+		if len(f) != 5 {
+			t.Fatalf("default cp3 peers shifted columns (got %d fields): %q", len(f), line)
+		}
+	}
+	var verb bytes.Buffer
+	writePeersTarget(&verb, list, true, "0.8.3", true)
+	if !containsANSI(verb.String()) || strings.Contains(verb.String(), "\x1b[33m0.8.3") {
+		t.Fatalf("verbose TTY table must highlight only behind version in yellow:\n%q", verb.String())
+	}
+	rows := rosterJSON(list, nil, time.Now())
+	if !rows[0].Behind || rows[1].Behind {
+		t.Fatalf("rosterJSON Behind wrong (sorted boss, keeper): %+v", rows)
 	}
 }

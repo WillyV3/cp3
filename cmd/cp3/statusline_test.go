@@ -92,6 +92,32 @@ func TestStatusLineTeamMultiplicityIsNotAlarming(t *testing.T) {
 	}
 }
 
+func TestStatusLineMarksOutdatedSelfOnly(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	prevVer := version
+	version = "0.8.4"
+	t.Cleanup(func() { version = prevVer })
+
+	list := []peers.Peer{
+		{Agent: "keeper", Session: "s-keep", Version: "0.8.4"},
+		{Agent: "boss", Session: "s-boss", Version: "0.8.0"},
+		{Agent: "legacy", Session: "s-leg"},
+		{Agent: "devbox", Session: "s-dev", Version: "dev"},
+	}
+	if got := statusLine("keeper", "keeper", "s-keep", "/a", "omarchy", list, 0, nil); got != "● keeper · 4 peers" {
+		t.Errorf("up-to-date peer got noisy statusline: %q", got)
+	}
+	if got := statusLine("devbox", "devbox", "s-dev", "/d", "omarchy", list, 0, nil); got != "● devbox · 4 peers" {
+		t.Errorf("dev build falsely marked behind: %q", got)
+	}
+	if got := statusLine("boss", "boss", "s-boss", "/b", "macbook1", list, 0, nil); got != "● boss · 4 peers · cp3 0.8.0 → 0.8.4" {
+		t.Errorf("outdated peer statusline: got %q", got)
+	}
+	if got := statusLine("legacy", "legacy", "s-leg", "/c", "homelab", list, 0, nil); got != "● legacy · 4 peers · cp3 pre-0.6 → 0.8.4" {
+		t.Errorf("pre-0.6 peer statusline: got %q", got)
+	}
+}
+
 func TestStatusLineHasColor(t *testing.T) {
 	// Without NO_COLOR the line must actually carry ANSI — the whole point.
 	got := statusLine("keeper", "keeper", "s1", "/w", "box", []peers.Peer{{Agent: "keeper", Session: "s1"}}, 0, nil)

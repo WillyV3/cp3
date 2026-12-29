@@ -70,4 +70,16 @@ func TestBehind(t *testing.T) {
 	if got := behind(roster); got != want {
 		t.Fatalf("behind:\n got %s\nwant %s", got, want)
 	}
+
+	prevVer := version
+	version = "0.8.4"
+	t.Cleanup(func() { version = prevVer })
+	devAndOld := []peers.Peer{
+		{Agent: "keeper", Machine: "omarchy", Version: "dev"},
+		{Agent: "boss", Machine: "macbook1", Version: "0.8.0"},
+		{Agent: "current", Machine: "omarchy", Version: "0.8.4"},
+	}
+	if got, want2 := behind(devAndOld), "1 on cp3 older than 0.8.4: boss (macbook1 0.8.0)"; got != want2 {
+		t.Fatalf("behind with local 0.8.4:\n got %s\nwant %s", got, want2)
+	}
 }
