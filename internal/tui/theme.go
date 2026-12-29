@@ -2,10 +2,12 @@
 package tui
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/charmbracelet/lipgloss"
 )
@@ -53,8 +55,12 @@ var builtinPalettes = map[PaletteSource]Palette{
 	},
 }
 
+const themeExecTimeout = 500 * time.Millisecond
+
 var themeColorQuery = func(slot string) (string, bool) {
-	out, err := exec.Command("omarchy-theme-color", slot).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), themeExecTimeout)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "omarchy-theme-color", slot).Output()
 	hex := strings.TrimSpace(string(out))
 	return hex, err == nil && hex != ""
 }

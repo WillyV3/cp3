@@ -3,10 +3,13 @@ package tui
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -30,8 +33,6 @@ const (
 	promptNone promptMode = iota
 	promptFilter
 	promptCompose
-	promptConfirmRelease
-	promptConfirmReap
 )
 
 // Options configures a live TUI session or a single-frame Dump.
@@ -44,7 +45,6 @@ type Options struct {
 	Height       int
 	Select       string
 	Color        bool
-	StaleCutoff  time.Duration
 }
 
 func (o Options) withDefaults() Options {
@@ -60,9 +60,6 @@ func (o Options) withDefaults() Options {
 	if o.Height <= 0 {
 		o.Height = 30
 	}
-	if o.StaleCutoff <= 0 {
-		o.StaleCutoff = 7 * 24 * time.Hour
-	}
 	return o
 }
 
@@ -73,8 +70,14 @@ type rosterLoadedMsg struct {
 }
 
 type watchBatchMsg struct{}
+type watchErrMsg struct{ err error }
 type pollTickMsg time.Time
 type themeTickMsg time.Time
+type themeCheckedMsg struct {
+	stamp   string
+	palette Palette
+	changed bool
+}
 type actionDoneMsg struct {
 	status string
 	err    error
@@ -83,17 +86,17 @@ type actionDoneMsg struct {
 
 // Model is the Bubble Tea model for cp3 tui. All network I/O happens in tea.Cmds.
 type Model struct {
-	backend   Backend
-	opts      Options
-	store     *LogStore
-	watchCh   chan struct{}
-	cancelBg  context.CancelFunc
-	styles    Styles
-	themeName string
+	backend    Backend
+	opts       Options
+	store      *LogStore
+	watchCh    chan struct{}
+	watchErrCh chan error
+	cancelBg   context.CancelFunc
+	styles     Styles
+	themeName  string
 
 	allRows       []Row
 	visible       []Row
-	cons          []peers.ConsumerStatus
 	machines      []string
 	machineIdx    int // 0 = all, 1..len(machines)
 	filter        string
@@ -102,12 +105,12 @@ type Model struct {
 	tab           rightTab
 	prompt        promptMode
 	input         string
+	composeTarget string
 	replyTo       string
-	confirmTarget string
-	reapTargets   []string
 
 	statusMsg string
 	errMsg    string
+	watchErr  string
 	loaded    bool
 	home      string
 	width     int
@@ -123,21 +126,21 @@ func New(b Backend, store *LogStore, opts Options) Model {
 	home, _ := os.UserHomeDir()
 	pal := LoadPalette(opts.Palette)
 	return Model{
-		backend:   b,
-		opts:      opts,
-		store:     store,
-		watchCh:   make(chan struct{}, 1),
-		styles:    NewStyles(pal),
-		themeName: ThemeStamp(),
-		home:      home,
-		width:     opts.Width,
-		height:    opts.Height,
+		backend:    b,
+		opts:       opts,
+		store:      store,
+		watchCh:    make(chan struct{}, 1),
+		watchErrCh: make(chan error, 1),
+		styles:     NewStyles(pal),
+		themeName:  ThemeStamp(),
+		home:       home,
+		width:      opts.Width,
+		height:     opts.Height,
 	}
 }
 
 // ApplySnapshot loads peers and consumers directly (used by Dump and tests).
 func (m *Model) ApplySnapshot(list []peers.Peer, cons []peers.ConsumerStatus) {
-	m.cons = cons
 	m.allRows = BuildRows(list, cons, m.opts.LocalVersion)
 	m.rebuildMachines()
 	m.loaded = true
@@ -253,6 +256,16 @@ func waitWatchCmd(ch <-chan struct{}) tea.Cmd {
 	}
 }
 
+func waitWatchErrCmd(ch <-chan error) tea.Cmd {
+	return func() tea.Msg {
+		err, ok := <-ch
+		if !ok || err == nil {
+			return nil
+		}
+		return watchErrMsg{err: err}
+	}
+}
+
 func pollTickCmd() tea.Cmd {
 	return tea.Tick(2*time.Second, func(t time.Time) tea.Msg { return pollTickMsg(t) })
 }
@@ -261,9 +274,28 @@ func themeTickCmd() tea.Cmd {
 	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return themeTickMsg(t) })
 }
 
+func checkThemeCmd(source PaletteSource, prevStamp string) tea.Cmd {
+	return func() tea.Msg {
+		now := ThemeStamp()
+		if now == prevStamp {
+			return themeCheckedMsg{stamp: now}
+		}
+		return themeCheckedMsg{stamp: now, palette: LoadPalette(source), changed: true}
+	}
+}
+
 // Init starts roster polling, theme polling, and event-stream notifications.
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(m.fetchRosterCmd(), pollTickCmd(), themeTickCmd(), waitWatchCmd(m.watchCh))
+	cmds := []tea.Cmd{
+		m.fetchRosterCmd(),
+		pollTickCmd(),
+		waitWatchCmd(m.watchCh),
+		waitWatchErrCmd(m.watchErrCh),
+	}
+	if m.opts.Palette == PaletteAuto {
+		cmds = append(cmds, themeTickCmd())
+	}
+	return tea.Batch(cmds...)
 }
 
 // Update handles messages and keyboard input.
@@ -285,17 +317,30 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case watchBatchMsg:
 		return m, waitWatchCmd(m.watchCh)
 
+	case watchErrMsg:
+		if msg.err != nil {
+			m.watchErr = msg.err.Error()
+		}
+		return m, nil
+
 	case pollTickMsg:
 		return m, tea.Batch(m.fetchRosterCmd(), pollTickCmd())
 
 	case themeTickMsg:
-		if m.opts.Palette == PaletteAuto {
-			if now := ThemeStamp(); now != m.themeName {
-				m.themeName = now
-				m.styles = NewStyles(LoadPalette(m.opts.Palette))
-			}
+		if m.opts.Palette != PaletteAuto {
+			return m, nil
 		}
-		return m, themeTickCmd()
+		return m, checkThemeCmd(m.opts.Palette, m.themeName)
+
+	case themeCheckedMsg:
+		if msg.changed && msg.stamp != m.themeName {
+			m.themeName = msg.stamp
+			m.styles = NewStyles(msg.palette)
+		}
+		if m.opts.Palette == PaletteAuto {
+			return m, themeTickCmd()
+		}
+		return m, nil
 
 	case actionDoneMsg:
 		if msg.err != nil {
@@ -359,18 +404,20 @@ func (m Model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyEsc:
 			m.prompt = promptNone
 			m.input = ""
+			m.composeTarget = ""
 			m.replyTo = ""
 		case tea.KeyEnter:
 			text := strings.TrimSpace(m.input)
-			sel, ok := m.Selected()
+			target := m.composeTarget
+			replyTo := m.replyTo
 			m.prompt = promptNone
 			m.input = ""
-			replyTo := m.replyTo
+			m.composeTarget = ""
 			m.replyTo = ""
-			if !ok || text == "" {
+			if target == "" || text == "" {
 				return m, nil
 			}
-			return m, m.sendMessageCmd(sel.Name, text, replyTo)
+			return m, m.sendMessageCmd(target, text, replyTo)
 		case tea.KeyBackspace, tea.KeyCtrlH:
 			m.input = dropLastRune(m.input)
 		case tea.KeyCtrlU:
@@ -380,26 +427,6 @@ func (m Model) handlePromptKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case tea.KeyRunes:
 			m.input += string(msg.Runes)
 		}
-		return m, nil
-
-	case promptConfirmRelease:
-		target := m.confirmTarget
-		m.prompt = promptNone
-		m.confirmTarget = ""
-		if msg.String() == "y" || msg.String() == "Y" {
-			return m, m.releaseNameCmd(target)
-		}
-		m.statusMsg = "cancelled"
-		return m, nil
-
-	case promptConfirmReap:
-		targets := m.reapTargets
-		m.prompt = promptNone
-		m.reapTargets = nil
-		if msg.String() == "y" || msg.String() == "Y" {
-			return m, m.reapInboxesCmd(targets)
-		}
-		m.statusMsg = "cancelled"
 		return m, nil
 	}
 	return m, nil
@@ -445,45 +472,27 @@ func (m Model) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.refilter("")
 		}
 	case "m", "enter":
-		if _, ok := m.Selected(); ok {
+		if sel, ok := m.Selected(); ok {
 			m.prompt = promptCompose
 			m.input = ""
+			m.composeTarget = sel.Name
 			m.replyTo = ""
 		}
 	case "r":
 		if sel, ok := m.Selected(); ok {
+			m.composeTarget = sel.Name
+			m.replyTo = ""
 			thread := m.store.ThreadFor(sel.Name)
 			for i := len(thread) - 1; i >= 0; i-- {
-				if thread[i].Message.From == sel.Name {
-					m.replyTo = thread[i].Message.ID
+				tm := thread[i].Message
+				if tm.From == sel.Name && tm.To == m.opts.Sender {
+					m.replyTo = tm.ID
 					break
 				}
-			}
-			if m.replyTo == "" && len(thread) > 0 {
-				m.replyTo = thread[len(thread)-1].Message.ID
 			}
 			m.prompt = promptCompose
 			m.input = ""
 		}
-	case "R":
-		sel, ok := m.Selected()
-		if !ok {
-			return m, nil
-		}
-		if sel.Up {
-			m.errMsg = fmt.Sprintf("release refused: %s is held by a live session on %s", sel.Name, cmp.Or(sel.Machine, "network"))
-			return m, nil
-		}
-		m.prompt = promptConfirmRelease
-		m.confirmTarget = sel.Name
-	case "X":
-		targets := StaleEmptyInboxes(m.cons, time.Now(), m.opts.StaleCutoff)
-		if len(targets) == 0 {
-			m.statusMsg = "0 detached empty stale inboxes to reap"
-			return m, nil
-		}
-		m.prompt = promptConfirmReap
-		m.reapTargets = targets
 	}
 	return m, nil
 }
@@ -522,43 +531,6 @@ func (m Model) sendMessageCmd(to, content, replyTo string) tea.Cmd {
 			status: fmt.Sprintf("%s · id %s", st.Human(to), shortID(msg.ID)),
 			reload: true,
 		}
-	}
-}
-
-func (m Model) releaseNameCmd(agent string) tea.Cmd {
-	b := m.backend
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		list, err := b.Peers(ctx)
-		if err != nil {
-			return actionDoneMsg{err: err}
-		}
-		for _, p := range list {
-			if p.Agent == agent {
-				return actionDoneMsg{err: fmt.Errorf("release: %s is held by a live session on %s", agent, p.Machine)}
-			}
-		}
-		if err := b.Deregister(ctx, agent); err != nil {
-			return actionDoneMsg{err: err}
-		}
-		return actionDoneMsg{status: "released " + agent, reload: true}
-	}
-}
-
-func (m Model) reapInboxesCmd(names []string) tea.Cmd {
-	b := m.backend
-	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
-		reaped := 0
-		for _, n := range names {
-			if err := b.DeleteInbox(ctx, n); err != nil {
-				return actionDoneMsg{err: fmt.Errorf("reap %s: %w", n, err), reload: reaped > 0}
-			}
-			reaped++
-		}
-		return actionDoneMsg{status: fmt.Sprintf("reaped %d stale empty inbox(es)", reaped), reload: true}
 	}
 }
 
@@ -926,23 +898,21 @@ func (m Model) renderFooter(width int) string {
 			m.styles.Muted.Render("   (enter keep · esc clear)")
 		return fitCell(width, line)
 	case promptCompose:
-		sel, _ := m.Selected()
-		prefix := fmt.Sprintf("send → %s", sel.Name)
+		prefix := fmt.Sprintf("send → %s", m.composeTarget)
 		if m.replyTo != "" {
 			prefix += fmt.Sprintf(" (reply #%s)", shortID(m.replyTo))
 		}
 		line := m.styles.TabActive.Render(prefix+": ") + m.input + m.styles.Cursor.Render("█") +
 			m.styles.Muted.Render("   (enter send · esc cancel)")
 		return fitCell(width, line)
-	case promptConfirmRelease:
-		return fitCell(width, m.styles.Warn.Render(fmt.Sprintf("release 12h name lease for down peer %q? (y/n)", m.confirmTarget)))
-	case promptConfirmReap:
-		return fitCell(width, m.styles.Warn.Render(fmt.Sprintf("reap %d detached empty stale inbox(es) (>7d)? (y/n)", len(m.reapTargets))))
 	}
 	if m.errMsg != "" {
 		return fitCell(width, m.styles.Blocked.Render("error: "+m.errMsg))
 	}
-	hints := "↑↓/jk select · tab firehose · / filter · g machine · m send · r reply · R release · X reap · q quit"
+	if m.watchErr != "" {
+		return fitCell(width, m.styles.Blocked.Render("watch error: "+m.watchErr))
+	}
+	hints := "↑↓/jk select · tab firehose · / filter · g machine · m send · r reply · q quit"
 	if m.statusMsg != "" {
 		return fitCell(width, m.styles.Up.Render(m.statusMsg)+m.styles.Muted.Render("  ·  "+hints))
 	}
@@ -1009,6 +979,12 @@ func abbreviatePath(path, home string) string {
 	return prefix + strings.Join(parts, "/")
 }
 
+var (
+	dumpWatchMax     = 3 * time.Second
+	dumpQuietInitial = 400 * time.Millisecond
+	dumpQuietAfter   = 150 * time.Millisecond
+)
+
 // Run launches the interactive full-screen TUI until quit or ctx cancellation.
 func Run(ctx context.Context, b Backend, opts Options) error {
 	opts = opts.withDefaults()
@@ -1019,20 +995,31 @@ func Run(ctx context.Context, b Backend, opts Options) error {
 	m := New(b, store, opts)
 	m.cancelBg = cancel
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
-		_ = b.Watch(wctx, true, func(e peers.Envelope) {
+		defer wg.Done()
+		defer close(m.watchCh)
+		defer close(m.watchErrCh)
+		err := b.Watch(wctx, true, func(e peers.Envelope) {
 			store.Ingest(e)
 			select {
 			case m.watchCh <- struct{}{}:
 			default:
 			}
 		})
-		close(m.watchCh)
+		if err != nil && wctx.Err() == nil {
+			m.watchErrCh <- err
+		}
 	}()
 
-	p := tea.NewProgram(m, tea.WithAltScreen())
+	p := tea.NewProgram(m, tea.WithAltScreen(), tea.WithContext(ctx))
 	_, err := p.Run()
 	cancel()
+	wg.Wait()
+	if errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {
+		return nil
+	}
 	return err
 }
 
@@ -1046,14 +1033,39 @@ func Dump(ctx context.Context, b Backend, opts Options) (string, error) {
 		defer lipgloss.SetColorProfile(prev)
 	}
 	store := &LogStore{}
-	wctx, wcancel := context.WithCancel(ctx)
-	quiet := time.AfterFunc(400*time.Millisecond, wcancel)
-	_ = b.Watch(wctx, true, func(e peers.Envelope) {
-		store.Ingest(e)
-		quiet.Reset(150 * time.Millisecond)
+	wctx, wcancel := context.WithTimeout(ctx, dumpWatchMax)
+	defer wcancel()
+
+	var qmu sync.Mutex
+	qstopped := false
+	var quietFired atomic.Bool
+	var gotEvent atomic.Bool
+	quiet := time.AfterFunc(dumpQuietInitial, func() {
+		quietFired.Store(true)
+		wcancel()
 	})
+	watchErr := b.Watch(wctx, true, func(e peers.Envelope) {
+		gotEvent.Store(true)
+		store.Ingest(e)
+		qmu.Lock()
+		if !qstopped {
+			quiet.Reset(dumpQuietAfter)
+		}
+		qmu.Unlock()
+	})
+	qmu.Lock()
+	qstopped = true
 	quiet.Stop()
+	qmu.Unlock()
 	wcancel()
+
+	if watchErr != nil {
+		normalQuiet := quietFired.Load() && errors.Is(watchErr, context.Canceled)
+		normalCap := gotEvent.Load() && errors.Is(watchErr, context.DeadlineExceeded)
+		if ctx.Err() != nil || (!normalQuiet && !normalCap) {
+			return "", fmt.Errorf("watch: %w", watchErr)
+		}
+	}
 
 	rctx, rcancel := context.WithTimeout(ctx, 3*time.Second)
 	defer rcancel()

@@ -30,10 +30,6 @@ func cmdTUI(args []string) {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if err := c.Setup(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, "setup:", err)
-		os.Exit(1)
-	}
 
 	opts := tui.Options{
 		Sender:       sender,

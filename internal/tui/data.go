@@ -21,8 +21,6 @@ type Backend interface {
 	Consumers(ctx context.Context) ([]peers.ConsumerStatus, error)
 	Watch(ctx context.Context, fromStart bool, fn func(peers.Envelope)) error
 	Send(ctx context.Context, m peers.Message) (peers.DeliveryStatus, error)
-	Deregister(ctx context.Context, agent string) error
-	DeleteInbox(ctx context.Context, name string) error
 }
 
 // Row is one peer on the unified roster (presence UNION inboxes-with-mail).
@@ -167,25 +165,6 @@ func BuildRows(list []peers.Peer, cons []peers.ConsumerStatus, localVersion stri
 	return out
 }
 
-// StaleEmptyInboxes returns consumer names safe to reap: inbox-* consumers
-// with nobody attached, zero pending/ack-pending messages, and idle past cutoff.
-func StaleEmptyInboxes(cons []peers.ConsumerStatus, now time.Time, cutoff time.Duration) []string {
-	var names []string
-	for _, cs := range cons {
-		if !strings.HasPrefix(cs.Name, "inbox-") {
-			continue
-		}
-		if cs.Waiting > 0 || cs.Pending > 0 || cs.AckPending > 0 {
-			continue
-		}
-		if cs.LastDelivery == nil || now.Sub(*cs.LastDelivery) > cutoff {
-			names = append(names, cs.Name)
-		}
-	}
-	slices.Sort(names)
-	return names
-}
-
 // ReceiptState summarizes how far one message got.
 type ReceiptState struct {
 	ShownTS   int64
@@ -214,13 +193,19 @@ type FirehoseEntry struct {
 type LogStore struct {
 	mu       sync.RWMutex
 	seenEnv  map[string]bool
+	envOrder []string
 	msgOrder []string
 	messages map[string]peers.Message
+	msgEnvs  map[string][]string
 	receipts map[string]ReceiptState
 	firehose []FirehoseEntry
 }
 
-const maxFirehoseEntries = 300
+const (
+	maxMessages        = 2000
+	maxSeenEnvs        = maxMessages * 4
+	maxFirehoseEntries = 300
+)
 
 // Ingest folds one Envelope into the store. Duplicate envelope IDs are ignored.
 func (s *LogStore) Ingest(e peers.Envelope) {
@@ -229,6 +214,7 @@ func (s *LogStore) Ingest(e peers.Envelope) {
 	if s.seenEnv == nil {
 		s.seenEnv = make(map[string]bool)
 		s.messages = make(map[string]peers.Message)
+		s.msgEnvs = make(map[string][]string)
 		s.receipts = make(map[string]ReceiptState)
 	}
 	if e.ID != "" {
@@ -236,6 +222,16 @@ func (s *LogStore) Ingest(e peers.Envelope) {
 			return
 		}
 		s.seenEnv[e.ID] = true
+		s.envOrder = append(s.envOrder, e.ID)
+		if len(s.envOrder) > maxSeenEnvs {
+			excess := len(s.envOrder) - maxSeenEnvs
+			for _, oldEnv := range s.envOrder[:excess] {
+				delete(s.seenEnv, oldEnv)
+			}
+			copy(s.envOrder, s.envOrder[excess:])
+			clear(s.envOrder[maxSeenEnvs:])
+			s.envOrder = s.envOrder[:maxSeenEnvs]
+		}
 	}
 
 	detail := ""
@@ -250,42 +246,54 @@ func (s *LogStore) Ingest(e peers.Envelope) {
 				s.msgOrder = append(s.msgOrder, m.ID)
 			}
 			s.messages[m.ID] = m
+			if e.ID != "" {
+				s.msgEnvs[m.ID] = append(s.msgEnvs[m.ID], e.ID)
+			}
 			if m.ReplyTo != "" {
-				rc := s.receipts[m.ReplyTo]
-				if rc.RepliedTS == 0 {
-					rc.RepliedTS = m.TS
-					rc.RepliedBy = m.From
-					rc.ReplyID = m.ID
-					s.receipts[m.ReplyTo] = rc
+				if _, ok := s.messages[m.ReplyTo]; ok {
+					rc := s.receipts[m.ReplyTo]
+					if rc.RepliedTS == 0 {
+						rc.RepliedTS = m.TS
+						rc.RepliedBy = m.From
+						rc.ReplyID = m.ID
+						s.receipts[m.ReplyTo] = rc
+					}
 				}
 			}
+			s.evictMessagesLocked()
 			first, _, _ := strings.Cut(strings.TrimSpace(m.Content), "\n")
 			detail = fmt.Sprintf("%s → %s  %s", m.From, m.To, truncatePlain(first, 64))
 		}
 	case peers.EventReceipt:
 		var r peers.Receipt
 		if json.Unmarshal(e.Data, &r) == nil && r.ID != "" {
-			cur := s.receipts[r.ID]
 			ts := r.TS
 			if ts == 0 {
 				ts = e.TS
 			}
+			_, haveMsg := s.messages[r.ID]
+			cur := s.receipts[r.ID]
 			switch r.State {
 			case "shown":
-				if cur.ShownTS == 0 {
+				if haveMsg && cur.ShownTS == 0 {
 					cur.ShownTS = ts
 					cur.ShownBy = r.By
 				}
 				detail = fmt.Sprintf("shown %s by %s", shortID(r.ID), r.By)
 			case "replied":
-				if cur.RepliedTS == 0 {
+				if haveMsg && cur.RepliedTS == 0 {
 					cur.RepliedTS = ts
 					cur.RepliedBy = r.By
 					cur.ReplyID = r.ReplyID
 				}
 				detail = fmt.Sprintf("replied %s by %s", shortID(r.ID), r.By)
 			}
-			s.receipts[r.ID] = cur
+			if haveMsg {
+				s.receipts[r.ID] = cur
+				if e.ID != "" {
+					s.msgEnvs[r.ID] = append(s.msgEnvs[r.ID], e.ID)
+				}
+			}
 		}
 	case peers.EventRegister:
 		var p peers.Peer
@@ -308,6 +316,25 @@ func (s *LogStore) Ingest(e peers.Envelope) {
 	if len(s.firehose) > maxFirehoseEntries {
 		s.firehose = slices.Clone(s.firehose[len(s.firehose)-maxFirehoseEntries:])
 	}
+}
+
+func (s *LogStore) evictMessagesLocked() {
+	if len(s.msgOrder) <= maxMessages {
+		return
+	}
+	excess := len(s.msgOrder) - maxMessages
+	for _, oldID := range s.msgOrder[:excess] {
+		delete(s.messages, oldID)
+		delete(s.receipts, oldID)
+		for _, envID := range s.msgEnvs[oldID] {
+			delete(s.seenEnv, envID)
+		}
+		delete(s.msgEnvs, oldID)
+		delete(s.seenEnv, oldID)
+	}
+	copy(s.msgOrder, s.msgOrder[excess:])
+	clear(s.msgOrder[maxMessages:])
+	s.msgOrder = s.msgOrder[:maxMessages]
 }
 
 // ThreadFor returns all messages sent to or from agent in log order, with
