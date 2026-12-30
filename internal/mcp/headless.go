@@ -16,19 +16,6 @@ var parentArgs = func(pid int) string {
 	return strings.TrimSpace(string(out))
 }
 
-// headlessReason says why this Claude must stay ephemeral (send and list,
-// but no name, no presence), or "" when it is a session a person sits in.
-//
-// A Claude that another program drives is not a peer anyone can talk to:
-// pi-claude-bridge runs Claude Code as pi's model backend, and that child
-// loaded the claude-peers MCP from ~/.claude.json and claimed the directory's
-// name as a "claude" peer, racing the pi session that was the real peer
-// (homelab, 2026-10-21: pi got "homelab-pi-test-pi", the bridge child held
-// "homelab-pi-test", mail to the bare name went to a process that never
-// read it). The same is true of claude -p from a cron or a daemon. Three
-// signals, any one is enough: the Agent SDK marks its child's environment,
-// pi marks every child it spawns, and a headless Claude's command line says
-// so. CLAUDE_PEERS_EPHEMERAL stays as the explicit override.
 // argsBeforeDoubleDash returns the portion of a ps-joined command line before
 // a standalone "--" separator, or the whole string when none is present.
 func argsBeforeDoubleDash(args string) string {
@@ -42,6 +29,19 @@ func argsBeforeDoubleDash(args string) string {
 	return strings.Join(fields, " ")
 }
 
+// headlessReason says why this Claude must stay ephemeral (send and list,
+// but no name, no presence), or "" when it is a session a person sits in.
+//
+// A Claude that another program drives is not a peer anyone can talk to:
+// pi-claude-bridge runs Claude Code as pi's model backend, and that child
+// loaded the claude-peers MCP from ~/.claude.json and claimed the directory's
+// name as a "claude" peer, racing the pi session that was the real peer
+// (homelab, 2026-10-21: pi got "homelab-pi-test-pi", the bridge child held
+// "homelab-pi-test", mail to the bare name went to a process that never
+// read it). The same is true of claude -p from a cron or a daemon. Three
+// signals, any one is enough: the Agent SDK marks its child's environment,
+// pi marks every child it spawns, and a headless Claude's command line says
+// so. CLAUDE_PEERS_EPHEMERAL stays as the explicit override.
 func headlessReason(getenv func(string) string, args string) string {
 	switch {
 	case getenv("CLAUDE_PEERS_EPHEMERAL") != "":

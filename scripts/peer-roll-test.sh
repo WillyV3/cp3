@@ -156,6 +156,40 @@ fi
 # ---------------------------------------------------------------------------
 RULE="────────────────────────────────────────"
 
+# pi draws the folder into the same border; the words above it are conversation, not a draft.
+pi_screen() { printf 'chat text\n%s\nold notice\n%s\nmore chat text\n%s\n%s\n%s\n[model] seat\n10k/1000k\n' "$RULE" "$RULE" "$1" "$2" "$RULE"; }
+if pi_screen "${RULE} /some/folder ─" "" | check_pi_prompt_box_empty >/dev/null; then
+  ok "check_pi_prompt_box_empty: empty box under a border carrying the folder -> 0"
+else
+  fail "check_pi_prompt_box_empty: a labelled border's empty box should exit 0"
+fi
+if got=$(pi_screen "${RULE} /some/folder ─" "half a sentence" | check_pi_prompt_box_empty); then
+  fail "check_pi_prompt_box_empty: a draft under a labelled border should exit 1"
+elif [ "$got" = "half a sentence" ]; then
+  ok "check_pi_prompt_box_empty: a draft under a labelled border is found, not the chat -> 1"
+else
+  fail "check_pi_prompt_box_empty: a draft under a labelled border was reported as '$got'"
+fi
+if got=$(pi_screen "── ⠇ Working ${RULE} /some/folder ─" "" | check_pi_prompt_box_empty); then
+  fail "check_pi_prompt_box_empty: a working pi with a labelled border should exit 1"
+elif [[ "$got" == busy:* ]]; then
+  ok "check_pi_prompt_box_empty: a working pi with a labelled border is busy -> 1"
+else
+  fail "check_pi_prompt_box_empty: a working pi with a labelled border was reported as '$got'"
+fi
+
+TITLED="${RULE} my seat ─"
+if printf '%s\n❯ \n%s\n' "$TITLED" "$RULE" | check_prompt_box_empty >/dev/null; then
+  ok "check_prompt_box_empty: empty box under a rule carrying the session name -> 0"
+else
+  fail "check_prompt_box_empty: a named session's empty box should exit 0"
+fi
+if printf '%s\n❯ unsent words\n%s\n' "$TITLED" "$RULE" | check_prompt_box_empty >/dev/null; then
+  fail "check_prompt_box_empty: a named session's unsent text should exit 1"
+else
+  ok "check_prompt_box_empty: unsent text under a rule carrying the session name -> 1"
+fi
+
 if printf '%s\n❯ \n%s\n' "$RULE" "$RULE" | check_prompt_box_empty >/dev/null; then
   ok "check_prompt_box_empty: empty box -> 0"
 else

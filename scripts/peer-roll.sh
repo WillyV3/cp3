@@ -572,7 +572,8 @@ lines = raw.splitlines()
 
 ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 sgr_re = re.compile(r"\x1b\[([0-9;]*)m")
-rule_re = re.compile(r"^[─━═\-]{10,}$")
+# A named session draws its name into the top rule: "────── name ─".
+rule_re = re.compile(r"^[─━═\-]{10,}(?: \S.{0,120}? [─━═\-]{1,3})?$")
 
 def strip_ansi(s):
     return ansi_re.sub("", s)
@@ -699,8 +700,10 @@ lines = raw.splitlines()
 
 ansi_re = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 sgr_re = re.compile(r"\x1b\[([0-9;]*)m")
-rule_re = re.compile(r"^[─━═\-]{10,}$")
-busy_rule_re = re.compile(r"^[─━═]{2,}\s+.*\S.*\s+[─━═]{5,}$")
+# The top editor border may end in a label ("────── ~/project ─"); while pi works it
+# starts with a short run and a status ("── ⠇ Working ──────"), label or not.
+rule_re = re.compile(r"^[─━═\-]{10,}(?: \S.{0,200}? [─━═\-]{1,3})?$")
+busy_rule_re = re.compile(r"^[─━═]{2,9}\s+\S.*\s[─━═]{5,}")
 
 def strip_ansi(s):
     return ansi_re.sub("", s)
