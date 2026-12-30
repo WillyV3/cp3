@@ -256,5 +256,85 @@ else
   fail "engine-handover.py: selftest failed"
 fi
 
+# ---------------------------------------------------------------------------
+# (g) check_pi_pane_ready fails closed on missing/unreadable/null state
+# ---------------------------------------------------------------------------
+PI_READY_HOME="$TMPDIR_TEST/pi-ready"
+mkdir -p "$PI_READY_HOME/.local/share/cp3/by-pi-pid"
+
+run_pi_ready() {
+  (
+    HOME="$PI_READY_HOME"
+    OLD_PID="42424"
+    PEER="seat1"
+    PANE_ID="%0"
+    PANE_LOC="work:0.0"
+    tmx() {
+      case "$1" in
+        display-message) printf '0\n' ;;
+        capture-pane) cat "$SCRIPT_DIR/testdata/pi-screen-idle.ansi" ;;
+      esac
+    }
+    check_pi_pane_ready 1 preflight
+  ) >/dev/null 2>&1
+}
+
+PI_STATE_FILE="$PI_READY_HOME/.local/share/cp3/by-pi-pid/42424"
+rm -f "$PI_STATE_FILE"
+if run_pi_ready; then
+  fail "check_pi_pane_ready: missing state file should refuse"
+else
+  ok "check_pi_pane_ready: missing state file refuses"
+fi
+
+printf '{not valid json\n' > "$PI_STATE_FILE"
+if run_pi_ready; then
+  fail "check_pi_pane_ready: corrupt state file should refuse"
+else
+  ok "check_pi_pane_ready: corrupt state file refuses"
+fi
+
+printf '{"pid":42424,"claimed":"seat1","busy":null,"draft":false,"has_ui":true}\n' > "$PI_STATE_FILE"
+if run_pi_ready; then
+  fail "check_pi_pane_ready: busy=null should refuse"
+else
+  ok "check_pi_pane_ready: busy=null refuses"
+fi
+
+printf '{"pid":42424,"claimed":"seat1","busy":false,"draft":null,"has_ui":true}\n' > "$PI_STATE_FILE"
+if run_pi_ready; then
+  fail "check_pi_pane_ready: draft=null with has_ui=true should refuse"
+else
+  ok "check_pi_pane_ready: draft=null with has_ui=true refuses"
+fi
+
+printf '{"pid":42424,"claimed":"seat1","busy":false,"draft":null}\n' > "$PI_STATE_FILE"
+if run_pi_ready; then
+  fail "check_pi_pane_ready: draft=null with omitted has_ui should refuse"
+else
+  ok "check_pi_pane_ready: draft=null with omitted has_ui refuses"
+fi
+
+printf '{"pid":42424,"claimed":"seat1","busy":false,"draft":true,"has_ui":true}\n' > "$PI_STATE_FILE"
+if run_pi_ready; then
+  fail "check_pi_pane_ready: draft=true with has_ui=true should refuse"
+else
+  ok "check_pi_pane_ready: draft=true with has_ui=true refuses"
+fi
+
+printf '{"pid":42424,"claimed":"seat1","busy":false,"draft":null,"has_ui":false}\n' > "$PI_STATE_FILE"
+if run_pi_ready; then
+  ok "check_pi_pane_ready: draft=null with has_ui=false allowed"
+else
+  fail "check_pi_pane_ready: draft=null with has_ui=false should pass state check"
+fi
+
+printf '{"pid":42424,"claimed":"seat1","busy":false,"draft":false,"has_ui":true}\n' > "$PI_STATE_FILE"
+if run_pi_ready; then
+  ok "check_pi_pane_ready: busy=false draft=false has_ui=true -> 0"
+else
+  fail "check_pi_pane_ready: busy=false draft=false has_ui=true should pass"
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

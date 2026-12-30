@@ -33,6 +33,17 @@
 #   CP3_PI_ARGS   Extra arguments passed to `pi` (overrides ~/.config/cp3/pi-args).
 #   CP3_CLAUDE_TO_PI
 #                 Path to the Claude-to-pi converter binary (default: `claude-to-pi` on PATH).
+#
+# Rolling a peer on another machine (manual):
+#   This script only rolls peers on the local machine. For a peer on another
+#   machine, run these steps on that machine:
+#   1. Confirm the peer is idle with an empty prompt box and a clean git tree.
+#   2. Run once:
+#        claude plugin marketplace update pi-subagent && claude plugin update pi@pi-subagent
+#   3. In the peer's pane, run /exit and note the conversation id from the
+#      "Resume this session with" line Claude prints on exit, then relaunch:
+#        cp3 run --as <name> --resume <conversation id> <its original flags>
+#   4. Confirm with `cp3 peers --json` (name up, new pid) and `claude plugin list`.
 
 set -euo pipefail
 
@@ -260,22 +271,33 @@ find_live_session() {
 
 # Finds the live pi session claiming $peer under ~/.local/share/cp3/by-pi-pid.
 # Sets: FOUND_PID, FOUND_PI_SESS, FOUND_PI_ID, FOUND_CWD, FOUND_TMUX_PANE,
-#       FOUND_BUSY, FOUND_DRAFT, FOUND_SUB_PID.
+#       FOUND_BUSY, FOUND_DRAFT, FOUND_HAS_UI, FOUND_SUB_PID.
 find_live_pi_session() {
   local target_peer=$1 exclude_pid=${2:-} require_pane=${3:-}
   FOUND_PID="" FOUND_PI_SESS="" FOUND_PI_ID="" FOUND_CWD="" FOUND_TMUX_PANE=""
-  FOUND_BUSY="" FOUND_DRAFT="" FOUND_SUB_PID=""
+  FOUND_BUSY="" FOUND_DRAFT="" FOUND_HAS_UI="" FOUND_SUB_PID=""
   local state_dir="$HOME/.local/share/cp3/by-pi-pid"
   local -a matches=()
-  local f base pid claimed sess_file sess_id cwd tmux_pane busy draft sub_pid
+  local f base pid claimed sess_file sess_id cwd tmux_pane busy draft has_ui sub_pid
 
   shopt -s nullglob
   for f in "$state_dir"/*; do
     [ -f "$f" ] || continue
     base=$(basename "$f")
     [[ "$base" =~ ^[0-9]+$ ]] || continue
-    IFS=$'\x1f' read -r pid claimed sess_file sess_id cwd tmux_pane busy draft sub_pid < <(
-      jq -r '[(.pid // "" | tostring), (.claimed // ""), (.session_file // ""), (.session_id // ""), (.cwd // ""), (.tmux_pane // ""), (.busy // false | tostring), (.draft // false | tostring), (.sub_pid // "" | tostring)] | join("\u001f")' "$f" 2>/dev/null || true
+    IFS=$'\x1f' read -r pid claimed sess_file sess_id cwd tmux_pane busy draft has_ui sub_pid < <(
+      jq -r '[
+        (.pid // "" | tostring),
+        (.claimed // ""),
+        (.session_file // ""),
+        (.session_id // ""),
+        (.cwd // ""),
+        (.tmux_pane // ""),
+        (if .busy == true then "true" elif .busy == false then "false" else "null" end),
+        (if .draft == true then "true" elif .draft == false then "false" else "null" end),
+        (if .has_ui == false then "false" else "true" end),
+        (.sub_pid // "" | tostring)
+      ] | join("\u001f")' "$f" 2>/dev/null || true
     )
     [[ "$pid" =~ ^[0-9]+$ ]] || pid="$base"
     [ "$pid" = "$base" ] || continue
@@ -302,6 +324,7 @@ find_live_pi_session() {
     FOUND_TMUX_PANE="$tmux_pane"
     FOUND_BUSY="$busy"
     FOUND_DRAFT="$draft"
+    FOUND_HAS_UI="$has_ui"
     FOUND_SUB_PID="$sub_pid"
   done
   shopt -u nullglob
@@ -410,6 +433,8 @@ for tok in shlex.split(sys.argv[1]):
 
 # Collects configured MCP server command signatures (command + first arg) from
 # Claude and pi MCP configs so custom MCP servers are recognized.
+# Drops empty or generic-launcher-only signatures so unrelated processes are
+# never whitelisted.
 configured_mcp_sigs() {
   local cwd=$1
   local pi_agent_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}"
@@ -595,6 +620,7 @@ def apply_sgr(params, dim, rev, grey):
         i += 1
     return dim, rev, grey
 
+# Track SGR state starting from the top rule line so carried attributes are accurate.
 dim = rev = grey = False
 for m in sgr_re.finditer(lines[r1]):
     dim, rev, grey = apply_sgr(m.group(1), dim, rev, grey)
@@ -642,6 +668,9 @@ if not marker_found:
 if not vis_styles:
     sys.exit(0)
 
+# Empty only if every visible char is dim/grey, OR (Claude Code placeholder
+# format) char 0 is the reverse-video cursor and all remaining visible chars
+# (>= 1) are dim/grey. Anything uncertain fails closed.
 all_dim = all(dg for dg, _ in vis_styles)
 placeholder_with_cursor = (
     len(vis_styles) >= 2
@@ -874,16 +903,31 @@ check_pane_ready() {
 check_pi_pane_ready() {
   local step=$1 tag=$2
   local state_file="$HOME/.local/share/cp3/by-pi-pid/$OLD_PID"
-  if [ -f "$state_file" ]; then
-    local busy draft
-    IFS=$'\x1f' read -r busy draft < <(
-      jq -r '[(.busy // false | tostring), (.draft // false | tostring)] | join("\u001f")' "$state_file" 2>/dev/null || echo "false"$'\x1f'"false"
-    )
-    if [ "$busy" = "true" ]; then
-      die_step "$step" "$tag" "REFUSED — pi session pid $OLD_PID reports busy"
-    fi
+  if [ ! -f "$state_file" ] || [ ! -r "$state_file" ]; then
+    die_step "$step" "$tag" "REFUSED — pi state file '$state_file' is missing or unreadable"
+  fi
+  local state_fields busy draft has_ui
+  state_fields=$(
+    jq -r '[
+      (if .busy == true then "true" elif .busy == false then "false" else "null" end),
+      (if .draft == true then "true" elif .draft == false then "false" else "null" end),
+      (if .has_ui == false then "false" else "true" end)
+    ] | join("\u001f")' "$state_file" 2>/dev/null
+  ) || die_step "$step" "$tag" "REFUSED — failed to parse pi state file '$state_file'"
+  [ -n "$state_fields" ] || die_step "$step" "$tag" "REFUSED — pi state file '$state_file' is empty"
+  IFS=$'\x1f' read -r busy draft has_ui <<< "$state_fields"
+  if [ "$busy" = "true" ]; then
+    die_step "$step" "$tag" "REFUSED — pi session pid $OLD_PID reports busy"
+  fi
+  if [ "$busy" != "false" ]; then
+    die_step "$step" "$tag" "REFUSED — pi session pid $OLD_PID has unreadable busy state (${busy:-missing})"
+  fi
+  if [ "$has_ui" != "false" ]; then
     if [ "$draft" = "true" ]; then
       die_step "$step" "$tag" "REFUSED — $PEER has unsent text in its prompt box"
+    fi
+    if [ "$draft" != "false" ]; then
+      die_step "$step" "$tag" "REFUSED — pi session pid $OLD_PID could not verify empty prompt box (draft=${draft:-missing})"
     fi
   fi
 
@@ -945,6 +989,7 @@ PLACEHOLDER_LOG=""
 PLACEHOLDER_PID=""
 PLACEHOLDER_HANDED_OFF=0
 HANDOVER_FILE=""
+OLD_STOPPED=0
 
 cleanup_all() {
   local rc=$?
@@ -973,7 +1018,20 @@ cleanup_all() {
   fi
   return "$rc"
 }
-trap cleanup_all EXIT INT TERM
+
+on_signal() {
+  local sig=$1 code=$2
+  trap - EXIT INT TERM
+  cleanup_all
+  if [ "${OLD_STOPPED:-0}" -eq 1 ] && [ -n "${RECOVERY_LINE:-}" ]; then
+    printf 'peer-roll: interrupted by %s after stopping %s; recover manually with: %s\n' \
+      "$sig" "${OLD_ENGINE:-engine}" "$RECOVERY_LINE" >&2
+  fi
+  exit "$code"
+}
+trap cleanup_all EXIT
+trap 'on_signal INT 130' INT
+trap 'on_signal TERM 143' TERM
 
 # ============================================================================
 # STEP 1: PREFLIGHT
@@ -985,6 +1043,7 @@ if [ -z "$THIS_MACHINE" ]; then
 fi
 
 PEERS_JSON=$("$CP3_CMD" peers --json 2>&1) || die_step 1 preflight "REFUSED — cp3 peers --json failed: $PEERS_JSON"
+PREFLIGHT_UP_NAMES=$(jq -c 'map(select(.up == true) | .name)' <<< "$PEERS_JSON" 2>/dev/null || echo '[]')
 PEER_ROW=$(jq -c --arg n "$PEER" 'map(select(.name == $n)) | .[0] // empty' <<< "$PEERS_JSON" 2>/dev/null || true)
 [ -n "$PEER_ROW" ] || die_step 1 preflight "REFUSED — peer '$PEER' is not on the cp3 roster"
 
@@ -1084,7 +1143,11 @@ else
   OLD_SUB_PID="$FOUND_SUB_PID"
 
   [ "$FOUND_BUSY" != "true" ] || die_step 1 preflight "REFUSED — pi session pid $OLD_PID reports busy"
-  [ "$FOUND_DRAFT" != "true" ] || die_step 1 preflight "REFUSED — $PEER has unsent text in its prompt box"
+  [ "$FOUND_BUSY" = "false" ] || die_step 1 preflight "REFUSED — pi session pid $OLD_PID has unreadable busy state (${FOUND_BUSY:-missing})"
+  if [ "$FOUND_HAS_UI" != "false" ]; then
+    [ "$FOUND_DRAFT" != "true" ] || die_step 1 preflight "REFUSED — $PEER has unsent text in its prompt box"
+    [ "$FOUND_DRAFT" = "false" ] || die_step 1 preflight "REFUSED — pi session pid $OLD_PID could not verify empty prompt box (draft=${FOUND_DRAFT:-missing})"
+  fi
   [ -d "$SEAT_CWD" ] || die_step 1 preflight "REFUSED — cwd '$SEAT_CWD' does not exist"
   [ -n "$PI_TMUX_PANE" ] || die_step 1 preflight "REFUSED — pi session pid $OLD_PID has no tmux pane recorded"
 
@@ -1243,6 +1306,8 @@ TARGET_PI_SESS="$REC_PI_SESS"
 NEW_CLAUDE_SEEN="$REC_CLAUDE_SEEN"
 NEW_PI_SEEN="$REC_PI_SEEN"
 HAS_HANDOVER="false"
+SRC_TRANSCRIPT=""
+EXPECTED_SRC_MARK=""
 
 if [ -z "$TO_ENGINE" ]; then
   if [ -z "${ROLL_UPDATE:-}" ]; then
@@ -1302,6 +1367,8 @@ else
       die_step 2 prepare "FAILED — could not read last Claude mark from '$CLAUDE_TRANSCRIPT'"
     NEW_PI_SEEN=$(/usr/bin/python3 -I "$HANDOVER_PY" last-mark --from pi --transcript "$TARGET_PI_SESS") || \
       die_step 2 prepare "FAILED — could not read last pi mark from '$TARGET_PI_SESS'"
+    SRC_TRANSCRIPT="$CLAUDE_TRANSCRIPT"
+    EXPECTED_SRC_MARK="$NEW_CLAUDE_SEEN"
     printf 'step 2 [prepare]: ok — converted to %s (claude_seen=%s, pi_seen=%s)\n' \
       "$TARGET_PI_SESS" "${NEW_CLAUDE_SEEN:-none}" "${NEW_PI_SEEN:-none}"
   else
@@ -1332,6 +1399,7 @@ else
       else
         NEW_PI_SEEN="$delta_mark"
       fi
+      EXPECTED_SRC_MARK="$delta_mark"
       if [ "$HAS_HANDOVER" != "true" ]; then
         rm -f "$HANDOVER_FILE"
         HANDOVER_FILE=""
@@ -1339,6 +1407,7 @@ else
       printf 'step 2 [prepare]: ok — handover=%s (bytes=%s, omitted=%s, mark=%s)\n' \
         "$HAS_HANDOVER" "${ho_bytes:-0}" "${ho_omitted:-0}" "${delta_mark:-none}"
     else
+      SRC_TRANSCRIPT=""
       HANDOVER_FILE=""
       printf 'step 2 [prepare]: ok — handover=false (no source transcript)\n'
     fi
@@ -1366,6 +1435,16 @@ if [ -n "$HELPERS_RECHECK" ]; then
   die_step 3 restart "REFUSED — running helper process(es) under pid $OLD_PID: $HELPERS_ONE_LINE"
 fi
 
+if [ -n "$TO_ENGINE" ] && [ -n "${SRC_TRANSCRIPT:-}" ]; then
+  [ -f "$SRC_TRANSCRIPT" ] || \
+    die_step 3 restart "REFUSED — source transcript '$SRC_TRANSCRIPT' disappeared after building handover; nothing stopped"
+  cur_src_mark=$(/usr/bin/python3 -I "$HANDOVER_PY" last-mark --from "$OLD_ENGINE" --transcript "$SRC_TRANSCRIPT") || \
+    die_step 3 restart "REFUSED — could not re-read last mark from '$SRC_TRANSCRIPT' before stop"
+  if [ "$cur_src_mark" != "$EXPECTED_SRC_MARK" ]; then
+    die_step 3 restart "REFUSED — source transcript '$SRC_TRANSCRIPT' changed after building handover (mark ${EXPECTED_SRC_MARK:-none} -> ${cur_src_mark:-none}); nothing stopped"
+  fi
+fi
+
 # Keep the pane alive on exit as a safety net so it cannot be destroyed if the
 # pane process exits; a failed set-option is fatal before killing.
 SET_REMAIN=0
@@ -1381,6 +1460,7 @@ printf 'step 3 [restart]: stopping %s pid %s (conv=%s); manual recovery: %s\n' \
 
 # End the old engine cleanly via SIGTERM only; fail loudly if it ignores it.
 SIGTERM_WAIT_SECS=15
+OLD_STOPPED=1
 kill -TERM "$OLD_PID" 2>/dev/null || true
 dead=0
 for _ in $(seq 1 $((SIGTERM_WAIT_SECS * 5))); do
@@ -1391,6 +1471,7 @@ for _ in $(seq 1 $((SIGTERM_WAIT_SECS * 5))); do
   sleep 0.2
 done
 if [ "$dead" -ne 1 ]; then
+  OLD_STOPPED=0
   if [ "$SET_REMAIN" -eq 1 ]; then
     tmx set-option -p -u -t "$PANE_ID" remain-on-exit 2>/dev/null || true
   fi
@@ -1591,6 +1672,7 @@ if [ -z "$TO_ENGINE" ]; then
 
   PLUGIN_LINE=$(plugin_list_line "$PLUGIN_SPEC")
 
+  OLD_STOPPED=0
   printf 'step 4 [confirm]: ok — name=%s version=%s pid=%s->%s conv=%s plugin="%s"\n' \
     "$NEW_NAME" "$NEW_VERSION" "$OLD_PID" "$NEW_PID" "$NEW_CONV" "$PLUGIN_LINE"
   exit 0
@@ -1605,7 +1687,9 @@ deadline=$(( start_ts + 60 ))
 
 while [ "$(date +%s)" -le "$deadline" ]; do
   roster_now=$("$CP3_CMD" peers --json 2>/dev/null || echo '[]')
-  twin=$(jq -r --arg p1 "${PEER}-pi" --arg p2 "${PEER}-claude" 'map(select(.up == true and (.name == $p1 or .name == $p2)) | .name) | .[0] // ""' <<< "$roster_now" 2>/dev/null || true)
+  twin=$(jq -r --arg p1 "${PEER}-pi" --arg p2 "${PEER}-claude" --argjson pre "$PREFLIGHT_UP_NAMES" \
+    'map(select(.up == true and (.name == $p1 or .name == $p2) and (.name as $nm | ($pre | index($nm)) == null)) | .name) | .[0] // ""' \
+    <<< "$roster_now" 2>/dev/null || true)
   if [ -n "$twin" ]; then
     die_step 4 confirm "FAILED — new engine registered under suffixed name '$twin' instead of '$PEER'; recover manually with: $RECOVERY_LINE"
   fi
@@ -1673,10 +1757,12 @@ if [ -n "$HANDOVER_FILE" ]; then
   HANDOVER_FILE=""
 fi
 
-# Final roster verification: exact name up, matching runtime, no suffixed twin.
+# Final roster verification: exact name up, matching runtime, no newly-appeared suffixed twin.
 roster_final=$("$CP3_CMD" peers --json 2>/dev/null || echo '[]')
 final_ok=$(jq -r --arg n "$PEER" --arg rt "$TARGET_ENGINE" 'map(select(.name == $n and .up == true and .runtime == $rt)) | length' <<< "$roster_final")
-final_twin=$(jq -r --arg p1 "${PEER}-pi" --arg p2 "${PEER}-claude" 'map(select(.up == true and (.name == $p1 or .name == $p2)) | .name) | .[0] // ""' <<< "$roster_final")
+final_twin=$(jq -r --arg p1 "${PEER}-pi" --arg p2 "${PEER}-claude" --argjson pre "$PREFLIGHT_UP_NAMES" \
+  'map(select(.up == true and (.name == $p1 or .name == $p2) and (.name as $nm | ($pre | index($nm)) == null)) | .name) | .[0] // ""' \
+  <<< "$roster_final")
 [ "$final_ok" = "1" ] && [ -z "$final_twin" ] || \
   die_step 4 confirm "FAILED — post-handoff roster check failed for '$PEER' (ok=$final_ok twin='$final_twin'); recover manually with: $RECOVERY_LINE"
 
@@ -1699,5 +1785,6 @@ fi
   --set "pane=$PANE_IDX" >/dev/null || \
   die_step 4 confirm "FAILED — could not update saved-peers.json via cp3 seat"
 
+OLD_STOPPED=0
 printf 'step 4 [confirm]: ok — name=%s engine=%s pid=%s->%s conv=%s pi_session=%s\n' \
   "$PEER" "$TARGET_ENGINE" "$OLD_PID" "$NEW_PID" "$CONV_ID" "${TARGET_PI_SESS:-none}"

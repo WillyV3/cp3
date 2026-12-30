@@ -27,10 +27,13 @@ if [[ "$H" != /tmp/swap-e2e.* ]] || [ ! -d "$H" ]; then
   echo "swap-e2e: unsafe scratch directory '$H'" >&2
   exit 1
 fi
-mkdir -p "$H/bin" "$H/badbin" "$H/tmux" "$H/home/.claude/sessions" \
+mkdir -p "$H/bin" "$H/badbin" "$H/termbin" "$H/tmux" "$H/home/.claude/sessions" \
   "$H/home/.claude/projects/scratch" "$H/home/.local/share/cp3/by-claude-pid" \
   "$H/home/.local/share/cp3/by-pi-pid" "$H/home/.config/cp3" \
-  "$H/agent/sessions" "$H/store" "$H/state" "$H/fifos" "$H/logs" "$H/work/seat1"
+  "$H/agent/sessions" "$H/store" "$H/state" "$H/fifos" "$H/logs" "$H/work/seat1" "$H/work/keepalive"
+
+REAL_TMUX=$(command -v tmux)
+REAL_PI=$(command -v pi)
 
 BROKER_PID=""
 STUB_PID=""
@@ -341,14 +344,14 @@ cat > "$HOME/.claude.json" <<JSON
 }
 JSON
 
-# Helper pi extension ONLY for test (f) live-child refusal: spawns/kills a direct
-# non-MCP child process (`sleep 60`) while pi stays idle.
+# Helper pi extension ONLY for test (f) live-child & unreadable-draft refusals.
 cat > "$H/helper-ext.ts" <<'EXT'
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { spawn, type ChildProcess } from "node:child_process";
 
 export default function (pi: ExtensionAPI) {
   let child: ChildProcess | undefined;
+  let savedGetEditor: (() => string) | undefined;
   pi.registerCommand("spawn-helper", {
     description: "spawn idle test child process",
     handler: async () => {
@@ -362,6 +365,26 @@ export default function (pi: ExtensionAPI) {
     handler: async () => {
       child?.kill("SIGTERM");
       child = undefined;
+    },
+  });
+  pi.registerCommand("break-editor", {
+    description: "make getEditorText throw for test",
+    handler: async (_args, ctx) => {
+      if (!savedGetEditor) {
+        savedGetEditor = ctx.ui.getEditorText.bind(ctx.ui);
+        ctx.ui.getEditorText = () => {
+          throw new Error("editor unavailable");
+        };
+      }
+    },
+  });
+  pi.registerCommand("fix-editor", {
+    description: "restore getEditorText",
+    handler: async (_args, ctx) => {
+      if (savedGetEditor) {
+        ctx.ui.getEditorText = savedGetEditor;
+        savedGetEditor = undefined;
+      }
     },
   });
   const stop = () => { child?.kill("SIGTERM"); child = undefined; };
@@ -426,13 +449,23 @@ chmod +x "$H/bin/claude-to-pi"
 
 export SWAP_SCRATCH_H="$H"
 
-# Failing stand-in claude for test (g).
+# Failing stand-in claude & pi for failed-launch / down-save tests.
 cat > "$H/badbin/claude" <<'BAD'
 #!/bin/bash
 echo "simulated claude startup failure" >&2
 exit 1
 BAD
 chmod +x "$H/badbin/claude"
+
+cat > "$H/bin/pi" <<PIWRAP
+#!/usr/bin/env bash
+if [ -f "$H/state/fail-pi" ]; then
+  echo "simulated pi startup failure" >&2
+  exit 1
+fi
+exec "$REAL_PI" "\$@"
+PIWRAP
+chmod +x "$H/bin/pi"
 
 # Scratch Unix socket listener for Claude's inbox socket (logs delivered mail).
 /usr/bin/python3 -I -c '
@@ -491,6 +524,7 @@ printf 'dirty\n' >> "$WORK/f.txt"
 # Start scratch tmux server and expose symlink so `cp3 save` (bare tmux with TMUX_TMPDIR)
 # sees the exact same private scratch server.
 tmx new-session -d -x 100 -y 30 -s work -c "$WORK" 'bash --norc --noprofile'
+tmx set-environment -g STUB_PORT "$STUB_PORT"
 SOCK_DIR="$H/tmux/tmux-$(id -u)"
 ln -sf swap2e "$SOCK_DIR/default"
 P0=$(tmx display-message -p -t work:0.0 '#{pane_id}')
@@ -501,7 +535,7 @@ for _ in $(seq 1 50); do
 done
 
 wait_claude_up() {
-  local peer=$1 exclude=${2:-}
+  local peer=$1 exclude=${2:-} pane=${3:-$P0}
   local f pid conv claimed up
   for _ in $(seq 1 80); do
     shopt -s nullglob
@@ -518,7 +552,7 @@ wait_claude_up() {
       if [ "$up" = "1" ]; then
         shopt -u nullglob
         for _ in $(seq 1 20); do
-          tmx capture-pane -t "$P0" -p 2>/dev/null | grep -q '❯' && break
+          tmx capture-pane -t "$pane" -p 2>/dev/null | grep -q '❯' && break
           sleep 0.1
         done
         printf '%s %s\n' "$pid" "$conv"
@@ -707,9 +741,9 @@ else
 fi
 
 # ============================================================================
-# Stint 2 (pi): type a sentence and verify it is recorded
+# Stint 2 (pi): type a sentence containing headless Claude flags and verify recorded
 # ============================================================================
-SENT_P1="STINT_P1_BRAVO_UNIQUE"
+SENT_P1="STINT_P1_BRAVO_UNIQUE claude -p --output-format stream-json --resume abc"
 tmx send-keys -t "$P0" -l -- "$SENT_P1"
 tmx send-keys -t "$P0" Enter
 for _ in $(seq 1 80); do
@@ -790,8 +824,40 @@ if [ "$rc" -eq 0 ] || ! grep -qi 'helper process' <<< "$out" || ! kill -0 "$P1_P
   f_ok=0; f_notes+=" child(rc=$rc out=$out)"
 fi
 
+# f6: unreadable editor draft in peer.ts -> draft: null -> refused
+tmx send-keys -t "$P0" -l -- "/break-editor"
+tmx send-keys -t "$P0" Enter
+sleep 0.3
+tmx send-keys -t "$P0" Space
+sleep 0.1
+tmx send-keys -t "$P0" BSpace
+draft_null_ok=0
+for _ in $(seq 1 40); do
+  if jq -e '.draft == null and .has_ui == true' "$HOME/.local/share/cp3/by-pi-pid/$P1_PID" >/dev/null 2>&1; then
+    draft_null_ok=1
+    break
+  fi
+  sleep 0.1
+done
+rc=0; out=$(bash "$PEER_ROLL" --to claude seat1 2>&1) || rc=$?
+tmx send-keys -t "$P0" -l -- "/fix-editor"
+tmx send-keys -t "$P0" Enter
+sleep 0.3
+tmx send-keys -t "$P0" Space
+sleep 0.1
+tmx send-keys -t "$P0" BSpace
+for _ in $(seq 1 40); do
+  if jq -e '.draft == false and .has_ui == true' "$HOME/.local/share/cp3/by-pi-pid/$P1_PID" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+if [ "$draft_null_ok" -ne 1 ] || [ "$rc" -eq 0 ] || ! kill -0 "$P1_PID" 2>/dev/null; then
+  f_ok=0; f_notes+=" draft-null(null=$draft_null_ok rc=$rc out=$out)"
+fi
+
 if [ "$f_ok" -eq 1 ] && kill -0 "$P1_PID" 2>/dev/null; then
-  ok "f. refusals (wrong engine, copy-mode, unsent draft, busy pi, live child): all refused and pi pid $P1_PID kept running"
+  ok "f. refusals (wrong engine, copy-mode, unsent draft, busy pi, live child, draft=null): all refused and pi pid $P1_PID kept running"
 else
   fail "f. refusals failed:$f_notes"
 fi
@@ -816,7 +882,8 @@ else
 fi
 
 # ============================================================================
-# Swap 2: pi -> claude (via `scripts/swap`)
+# Swap 2: pi -> claude (via `scripts/swap`) — also proves handover with
+# `claude -p --output-format stream-json --resume abc` keeps seat1's name
 # ============================================================================
 swap2_rc=0
 bash "$SWAP_BIN" seat1 claude >"$H/logs/swap2.log" 2>&1 || swap2_rc=$?
@@ -824,6 +891,12 @@ if [ "$swap2_rc" -ne 0 ]; then
   cat "$H/logs/swap2.log" >&2
 fi
 read -r C2_PID C2_CONV < <(wait_claude_up seat1 "$C1_PID" || echo " ")
+if [ "$swap2_rc" -eq 0 ] && [ -n "$C2_PID" ] && [ "$C2_CONV" = "$CONV_ID" ] && \
+   grep -q 'claude -p --output-format stream-json --resume abc' "$H/logs/claude-handovers.jsonl" 2>/dev/null; then
+  ok "handover with headless/resume flags after -- kept seat1 name (conv=$C2_CONV)"
+else
+  fail "handover with headless/resume flags failed (rc=$swap2_rc pid=$C2_PID conv=$C2_CONV)"
+fi
 
 # Type sentence in Claude stint 2.
 SENT_C2="STINT_C2_CHARLIE_UNIQUE"
@@ -844,6 +917,10 @@ if [ "$swap3_rc" -ne 0 ]; then
 fi
 read -r P2_PID PI_SESS2 < <(wait_pi_up seat1 "$P1_PID" || echo " ")
 wait_pi_idle "$P2_PID" || true
+
+# Stop the seat1-only roster auditor before multi-peer tests.
+kill -TERM "$AUDITOR_PID" 2>/dev/null || true
+wait "$AUDITOR_PID" 2>/dev/null || true
 
 # Check (a): claude -> pi -> claude -> pi in one pane, same name, zero extra names.
 bad_roster=$(cat "$ROSTER_BAD" 2>/dev/null || true)
@@ -920,9 +997,138 @@ else
 fi
 
 # ============================================================================
-# Test (g): new engine fails to start -> marks unchanged, no placeholder, recovery works
+# Test (k): source transcript mutated between handover build and stop -> refuses
 # ============================================================================
+cat > "$H/bin/cp3-mutate-between" <<'WRAP'
+#!/usr/bin/env bash
+set -euo pipefail
+if [ "${1:-}" = "peers" ] && [ "${2:-}" = "--json" ]; then
+  cnt_file="$MUTATE_COUNT_FILE"
+  n=$(cat "$cnt_file" 2>/dev/null || echo 0)
+  n=$((n + 1))
+  printf '%s\n' "$n" > "$cnt_file"
+  if [ "$n" -eq 2 ]; then
+    /usr/bin/python3 -I -c '
+import json, sys, time
+p = sys.argv[1]
+parent = None
+with open(p, encoding="utf-8") as f:
+    for ln in f:
+        if not ln.strip(): continue
+        o = json.loads(ln)
+        if o.get("type") != "session" and "id" in o:
+            parent = o["id"]
+now = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime())
+rec = {
+    "type": "message",
+    "id": "raceturn01",
+    "parentId": parent,
+    "timestamp": now,
+    "message": {"role": "user", "content": [{"type": "text", "text": "LATE_TURN_BETWEEN_BUILD_AND_STOP"}]},
+}
+with open(p, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+' "$MUTATE_TARGET_TRANSCRIPT"
+  fi
+fi
+exec "$REAL_CP3_BIN" "$@"
+WRAP
+chmod +x "$H/bin/cp3-mutate-between"
+
+rm -f "$H/state/mutate-count"
+race_rc=0
+race_out=$(MUTATE_COUNT_FILE="$H/state/mutate-count" MUTATE_TARGET_TRANSCRIPT="$PI_SESS" REAL_CP3_BIN="$H/bin/cp3" \
+  ROLL_CP3="$H/bin/cp3-mutate-between" bash "$PEER_ROLL" --to claude seat1 2>&1) || race_rc=$?
+if [ "$race_rc" -ne 0 ] && kill -0 "$P2_PID" 2>/dev/null && grep -qi 'changed after building handover' <<< "$race_out"; then
+  ok "k. transcript turn appended between handover build and stop was refused (pi pid $P2_PID still alive)"
+else
+  fail "k. transcript race was not refused (rc=$race_rc alive=$(kill -0 "$P2_PID" 2>/dev/null && echo 1 || echo 0) out=$race_out)"
+fi
+
+# ============================================================================
+# Test (l): SIGTERM sent between stop and launch -> cleans up, prints recovery, exits 143
+# ============================================================================
+cat > "$H/termbin/tmux" <<'TWRAP'
+#!/usr/bin/env bash
+if [[ "$*" == *'#{pane_dead}:#{pane_current_command}'* ]] && ! kill -0 "$TERM_WATCH_OLD_PID" 2>/dev/null; then
+  touch "$TERM_WINDOW_FILE"
+  for _ in $(seq 1 100); do
+    [ -f "$TERM_SENT_FILE" ] && break
+    sleep 0.05
+  done
+fi
+exec "$REAL_TMUX_BIN" "$@"
+TWRAP
+chmod +x "$H/termbin/tmux"
+
+rm -f "$H/state/term-window" "$H/state/term-sent"
+TERM_WATCH_OLD_PID="$P2_PID" TERM_WINDOW_FILE="$H/state/term-window" TERM_SENT_FILE="$H/state/term-sent" \
+  REAL_TMUX_BIN="$REAL_TMUX" PATH="$H/termbin:$PATH" \
+  bash "$PEER_ROLL" --to claude seat1 >"$H/logs/term-swap.log" 2>&1 &
+TERM_ROLL_PID=$!
+
+term_window_seen=0
+for _ in $(seq 1 200); do
+  if [ -f "$H/state/term-window" ]; then
+    term_window_seen=1
+    break
+  fi
+  kill -0 "$TERM_ROLL_PID" 2>/dev/null || break
+  sleep 0.1
+done
+if [ "$term_window_seen" -eq 1 ]; then
+  kill -TERM "$TERM_ROLL_PID" 2>/dev/null || true
+  touch "$H/state/term-sent"
+fi
+term_rc=0
+wait "$TERM_ROLL_PID" 2>/dev/null || term_rc=$?
+term_out=$(cat "$H/logs/term-swap.log" 2>/dev/null || true)
+term_ph_left=$(pgrep -f "$H/bin/cp3 register --agent seat1" 2>/dev/null || true)
+term_up=$("$H/bin/cp3" peers --json 2>/dev/null | jq -r 'map(select(.name == "seat1" and .up == true)) | length' 2>/dev/null || echo 1)
+term_recovery=$(printf '%s\n' "$term_out" | grep -oE 'recover manually with: .*' | tail -n 1 | sed 's/^recover manually with: //' || true)
+
+P2B_PID=""
+term_recovered=0
+if [ -n "$term_recovery" ]; then
+  tmx send-keys -t "$P0" -l -- "$term_recovery"
+  tmx send-keys -t "$P0" Enter
+  if read -r P2B_PID P2B_SESS < <(wait_pi_up seat1 "$P2_PID" || true); then
+    if [ -n "$P2B_PID" ] && [ "$P2B_SESS" = "$PI_SESS" ]; then
+      term_recovered=1
+    fi
+  fi
+fi
+
+if [ "$term_window_seen" -eq 1 ] && [ "$term_rc" -eq 143 ] && [ -z "$term_ph_left" ] && \
+   [ "$term_up" = "0" ] && [ -n "$term_recovery" ] && [ "$term_recovered" -eq 1 ]; then
+  ok "l. SIGTERM between stop and launch exited 143, cleaned placeholder, printed recovery line that revived pi pid $P2B_PID"
+else
+  fail "l. SIGTERM between stop and launch failed (seen=$term_window_seen rc=$term_rc ph_left='$term_ph_left' up=$term_up rec=$term_recovered)"
+  printf '%s\n' "$term_out" >&2
+fi
+[ -n "$P2B_PID" ] && wait_pi_idle "$P2B_PID" || true
+
+# ============================================================================
+# Test (g) + down-save in BOTH directions:
+# Start a second live peer (keepalive) so `cp3 save` rewrites saved-peers.json
+# while seat1 is down, then recover and swap back to Claude with right id & marks.
+# ============================================================================
+P_KEEP=$(tmx new-window -d -t '=work:' -c "$H/work/keepalive" -P -F '#{pane_id}' 'bash --norc --noprofile')
+for _ in $(seq 1 50); do
+  tmx capture-pane -t "$P_KEEP" -p 2>/dev/null | grep -q '\$' && break
+  sleep 0.1
+done
+printf -v keep_cmd 'cd %q && %q run --as keepalive' "$H/work/keepalive" "$H/bin/cp3"
+tmx send-keys -t "$P_KEEP" -l -- "$keep_cmd"
+tmx send-keys -t "$P_KEEP" Enter
+read -r KEEP_PID _ < <(wait_claude_up keepalive "" "$P_KEEP")
+
+# Direction 1: pi -> claude fails, seat1 is down while last engine was pi.
 BEFORE_FAIL_RECORD=$(cat "$HOME/.local/share/cp3/saved-peers.json")
+BEFORE_FAIL_SEAT=$("$H/bin/cp3" seat seat1 2>/dev/null || echo '{}')
+EXP_C_SEEN=$(jq -r '.claude_seen // ""' <<< "$BEFORE_FAIL_SEAT")
+EXP_P_SEEN=$(jq -r '.pi_seen // ""' <<< "$BEFORE_FAIL_SEAT")
+
 mv "$H/bin/claude" "$H/bin/claude.good"
 cp "$H/badbin/claude" "$H/bin/claude"
 fail_rc=0
@@ -933,12 +1139,23 @@ ph_left=$(pgrep -f "$H/bin/cp3 register --agent seat1" 2>/dev/null || true)
 up_after_fail=$("$H/bin/cp3" peers --json 2>/dev/null | jq -r 'map(select(.name == "seat1" and .up == true)) | length')
 recovery_line=$(printf '%s\n' "$fail_out" | grep -oE 'recover manually with: .*' | tail -n 1 | sed 's/^recover manually with: //' || true)
 
+# Run `cp3 save` while seat1 is DOWN (pi direction); marks & id must survive with down:true.
+down_save1_rc=0
+"$H/bin/cp3" save >"$H/logs/down-save-pi.log" 2>&1 || down_save1_rc=$?
+down_seat1=$("$H/bin/cp3" seat seat1 2>/dev/null || echo '{}')
+down_seat1_ok=$(jq -r --arg id "$CONV_ID" --arg ps "$PI_SESS" --arg cs "$EXP_C_SEEN" --arg pseen "$EXP_P_SEEN" \
+  '(.down == true) and (.engine == "pi") and (.id == $id) and (.pi_session == $ps) and (.claude_seen == $cs) and (.pi_seen == $pseen) and (.flags == ["--allowedTools", "Bash"])' \
+  <<< "$down_seat1" 2>/dev/null || echo false)
+restore_dry_down=$("$H/bin/cp3" restore -n 2>&1 || true)
+restore_skips_down=0
+grep -qi 'seat1.*down' <<< "$restore_dry_down" && restore_skips_down=1
+
 recovered_ok=0
 P3_PID=""
 if [ -n "$recovery_line" ]; then
   tmx send-keys -t "$P0" -l -- "$recovery_line"
   tmx send-keys -t "$P0" Enter
-  if read -r P3_PID P3_SESS < <(wait_pi_up seat1 "$P2_PID" || true); then
+  if read -r P3_PID P3_SESS < <(wait_pi_up seat1 "${P2B_PID:-$P2_PID}" || true); then
     if [ -n "$P3_PID" ] && [ "$P3_SESS" = "$PI_SESS" ]; then
       recovered_ok=1
     fi
@@ -953,11 +1170,107 @@ else
   printf '%s\n' "$fail_out" >&2
 fi
 
+# Normal swap back to Claude after pi down-save + recovery must succeed with right id & marks.
+wait_pi_idle "$P3_PID" || true
+back_to_claude_rc=0
+bash "$SWAP_BIN" seat1 claude >"$H/logs/back-to-claude.log" 2>&1 || back_to_claude_rc=$?
+read -r C3_PID C3_CONV < <(wait_claude_up seat1 "$C2_PID" || echo " ")
+seat_after_c3=$("$H/bin/cp3" seat seat1 2>/dev/null || echo '{}')
+c3_seat_ok=$(jq -r --arg id "$CONV_ID" --arg ps "$PI_SESS" --arg cs "$EXP_C_SEEN" \
+  '((.down // false) == false) and ((.engine // "") == "") and (.id == $id) and (.pi_session == $ps) and (.claude_seen == $cs) and ((.pi_seen // "") != "") and (.flags == ["--allowedTools", "Bash"])' \
+  <<< "$seat_after_c3" 2>/dev/null || echo false)
+
+# Direction 2: claude -> pi fails, seat1 is down while last engine was claude (with pi_session).
+EXP2_C_SEEN=$(jq -r '.claude_seen // ""' <<< "$seat_after_c3")
+EXP2_P_SEEN=$(jq -r '.pi_seen // ""' <<< "$seat_after_c3")
+touch "$H/state/fail-pi"
+fail2_rc=0
+fail2_out=$(bash "$PEER_ROLL" --to pi seat1 2>&1) || fail2_rc=$?
+rm -f "$H/state/fail-pi"
+recovery_line2=$(printf '%s\n' "$fail2_out" | grep -oE 'recover manually with: .*' | tail -n 1 | sed 's/^recover manually with: //' || true)
+
+down_save2_rc=0
+"$H/bin/cp3" save >"$H/logs/down-save-claude.log" 2>&1 || down_save2_rc=$?
+down_seat2=$("$H/bin/cp3" seat seat1 2>/dev/null || echo '{}')
+down_seat2_ok=$(jq -r --arg id "$CONV_ID" --arg ps "$PI_SESS" --arg cs "$EXP2_C_SEEN" --arg pseen "$EXP2_P_SEEN" \
+  '(.down == true) and ((.engine // "") == "") and (.id == $id) and (.pi_session == $ps) and (.claude_seen == $cs) and (.pi_seen == $pseen) and (.flags == ["--allowedTools", "Bash"])' \
+  <<< "$down_seat2" 2>/dev/null || echo false)
+
+C4_PID=""
+C4_CONV=""
+if [ -n "$recovery_line2" ]; then
+  tmx send-keys -t "$P0" -l -- "$recovery_line2"
+  tmx send-keys -t "$P0" Enter
+  read -r C4_PID C4_CONV < <(wait_claude_up seat1 "$C3_PID" || echo " ")
+fi
+"$H/bin/cp3" save >"$H/logs/save-after-c4.log" 2>&1 || true
+seat_after_c4=$("$H/bin/cp3" seat seat1 2>/dev/null || echo '{}')
+c4_cleared=$(jq -r '(.down // false) == false' <<< "$seat_after_c4" 2>/dev/null || echo false)
+
+# Stop keepalive helper peer cleanly.
+kill -TERM "$KEEP_PID" 2>/dev/null || true
+tmx kill-pane -t "$P_KEEP" 2>/dev/null || true
+for _ in $(seq 1 40); do
+  kill -0 "$KEEP_PID" 2>/dev/null || break
+  sleep 0.1
+done
+
+if [ "$down_save1_rc" -eq 0 ] && [ "$down_seat1_ok" = "true" ] && [ "$restore_skips_down" -eq 1 ] && \
+   [ "$back_to_claude_rc" -eq 0 ] && [ "$C3_CONV" = "$CONV_ID" ] && [ "$c3_seat_ok" = "true" ] && \
+   [ "$fail2_rc" -ne 0 ] && [ "$down_save2_rc" -eq 0 ] && [ "$down_seat2_ok" = "true" ] && \
+   [ -n "$C4_PID" ] && [ "$C4_CONV" = "$CONV_ID" ] && [ "$c4_cleared" = "true" ]; then
+  ok "down-save: cp3 save kept down seat in both directions, restore skipped down, recovery + swap back to Claude kept id & marks"
+else
+  fail "down-save check failed (d1=$down_save1_rc/$down_seat1_ok/skip=$restore_skips_down back=$back_to_claude_rc/$C3_CONV/$c3_seat_ok d2=$fail2_rc/$down_save2_rc/$down_seat2_ok c4=$C4_PID/$C4_CONV/$c4_cleared)"
+fi
+
+# ============================================================================
+# Test (m): separate live peer `seat1-pi` exists during claude -> pi -> claude swap
+# ============================================================================
+"$H/bin/cp3" register --agent seat1-pi --session sep-peer-01 --cwd "$WORK" >"$H/logs/seat1-pi.log" 2>&1 &
+TWIN_PEER_PID=$!
+BG_PIDS+=("$TWIN_PEER_PID")
+for _ in $(seq 1 50); do
+  up_tp=$("$H/bin/cp3" peers --json 2>/dev/null | jq -r 'map(select(.name == "seat1-pi" and .up == true)) | length' 2>/dev/null || echo 0)
+  [ "$up_tp" = "1" ] && break
+  sleep 0.1
+done
+
+twin_to_pi_rc=0
+bash "$PEER_ROLL" --to pi seat1 >"$H/logs/twin-to-pi.log" 2>&1 || twin_to_pi_rc=$?
+read -r P4_PRE P4_PRE_SESS < <(wait_pi_up seat1 "$P3_PID" || echo " ")
+[ -n "$P4_PRE" ] && wait_pi_idle "$P4_PRE" || true
+
+twin_to_claude_rc=0
+if [ "$twin_to_pi_rc" -eq 0 ] && [ -n "$P4_PRE" ]; then
+  bash "$PEER_ROLL" --to claude seat1 >"$H/logs/twin-to-claude.log" 2>&1 || twin_to_claude_rc=$?
+fi
+read -r C5_PID C5_CONV < <(wait_claude_up seat1 "$C4_PID" || echo " ")
+twin_still_alive=0
+kill -0 "$TWIN_PEER_PID" 2>/dev/null && twin_still_alive=1
+twin_still_up=$("$H/bin/cp3" peers --json 2>/dev/null | jq -r 'map(select(.name == "seat1-pi" and .up == true)) | length' 2>/dev/null || echo 0)
+
+kill -TERM "$TWIN_PEER_PID" 2>/dev/null || true
+wait "$TWIN_PEER_PID" 2>/dev/null || true
+
+if [ "$twin_to_pi_rc" -eq 0 ] && [ "$twin_to_claude_rc" -eq 0 ] && \
+   [ "$P4_PRE_SESS" = "$PI_SESS" ] && [ "$C5_CONV" = "$CONV_ID" ] && \
+   [ "$twin_still_alive" -eq 1 ] && [ "$twin_still_up" = "1" ]; then
+  ok "m. pre-existing live peer seat1-pi did not break claude->pi->claude swap and stayed untouched"
+else
+  fail "m. pre-existing seat1-pi broke swap (to_pi=$twin_to_pi_rc to_claude=$twin_to_claude_rc alive=$twin_still_alive up=$twin_still_up)"
+  cat "$H/logs/twin-to-pi.log" >&2 || true
+  cat "$H/logs/twin-to-claude.log" >&2 || true
+fi
+
 # ============================================================================
 # Test (h): cp3 save during/after pi stint keeps marks & engine=pi;
 #           cp3 restore after pane death brings pi back on same session
+#           (with STUB_PORT supplied by scratch tmux server env, not piRestoreEnv)
 # ============================================================================
-wait_pi_idle "$P3_PID" || true
+bash "$SWAP_BIN" seat1 pi >"$H/logs/swap-for-h.log" 2>&1 || true
+read -r P5_PID _ < <(wait_pi_up seat1 "${P4_PRE:-$P3_PID}" || echo " ")
+wait_pi_idle "$P5_PID" || true
 SAVE_AFTER_RC=0
 "$H/bin/cp3" save >"$H/logs/save-after.log" 2>&1 || SAVE_AFTER_RC=$?
 SAVE_AFTER_SEAT=$("$H/bin/cp3" seat seat1 2>/dev/null || echo '{}')
@@ -967,7 +1280,7 @@ tmx kill-pane -t "$P0" 2>/dev/null || true
 tmx kill-server 2>/dev/null || true
 rm -f "$SOCK_DIR/default"
 for _ in $(seq 1 50); do
-  kill -0 "$P3_PID" 2>/dev/null || break
+  kill -0 "$P5_PID" 2>/dev/null || break
   sleep 0.1
 done
 for _ in $(seq 1 50); do
@@ -976,9 +1289,14 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
+# Start an empty scratch default tmux server carrying STUB_PORT in its own env,
+# then run cp3 restore with STUB_PORT unset so piRestoreEnv cannot supply it.
+env -u TMUX -u TMUX_PANE tmux -f /dev/null new-session -d -s scratch-bg 'sleep 300'
+env -u TMUX -u TMUX_PANE tmux set-environment -g STUB_PORT "$STUB_PORT"
+
 RESTORE_RC=0
-"$H/bin/cp3" restore >"$H/logs/restore.log" 2>&1 || RESTORE_RC=$?
-read -r P4_PID P4_SESS < <(wait_pi_up seat1 "$P3_PID" || echo " ")
+env -u STUB_PORT "$H/bin/cp3" restore >"$H/logs/restore.log" 2>&1 || RESTORE_RC=$?
+read -r P4_PID P4_SESS < <(wait_pi_up seat1 "$P5_PID" || echo " ")
 
 h_during_ok=$(jq -r --arg id "$CONV_ID" --arg ps "$PI_SESS" \
   '(.engine == "pi") and (.id == $id) and (.pi_session == $ps) and ((.claude_seen // "") != "") and ((.pi_seen // "") != "") and (.flags == ["--allowedTools", "Bash"])' \

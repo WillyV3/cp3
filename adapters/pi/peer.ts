@@ -56,7 +56,7 @@ export default function (pi: ExtensionAPI) {
   let me = "" // the name cp3 says we hold; empty until the hello line arrives
   let wanted = "" // the name this session asks for; empty leaves it to cp3
   let busy = false
-  let lastDraft = false
+  let lastDraft: boolean | null = null
   let tmpSeq = 0
   // The session's ctx, until shutdown. pi throws on a ctx that outlived its
   // session, and a roster fetch can return after that: a headless run exited 1
@@ -69,12 +69,15 @@ export default function (pi: ExtensionAPI) {
   const stateDir = () => join(homedir(), ".local", "share", "cp3", "by-pi-pid")
   const statePath = () => join(stateDir(), String(process.pid))
 
-  const readDraft = (ctx: ExtensionContext | undefined): boolean => {
-    if (!ctx?.hasUI) return false
+  const readDraft = (ctx: ExtensionContext | undefined): boolean | null => {
+    if (!ctx?.hasUI) return null
+    if (typeof ctx.ui.getEditorText !== "function") return null
     try {
-      return ctx.ui.getEditorText().trim().length > 0
+      const text = ctx.ui.getEditorText()
+      if (typeof text !== "string") return null
+      return text.trim().length > 0
     } catch {
-      return false
+      return null
     }
   }
 
@@ -95,6 +98,7 @@ export default function (pi: ExtensionAPI) {
         session_id: ctx.sessionManager.getSessionId() ?? "",
         cwd: ctx.cwd,
         tmux_pane: process.env.TMUX_PANE ?? "",
+        has_ui: Boolean(ctx.hasUI),
         busy,
         draft,
         sub_pid: sub?.pid ?? 0,
