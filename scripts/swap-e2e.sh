@@ -107,6 +107,14 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+func randUUID() string {
+	b := make([]byte, 16)
+	rand.Read(b)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
 func main() {
 	scratchH := os.Getenv("SWAP_SCRATCH_H")
 	home := os.Getenv("HOME")
@@ -148,7 +156,7 @@ func main() {
 		}
 	}
 	if convID == "" {
-		convID = fmt.Sprintf("conv-%d-%d-%s", time.Now().Unix(), os.Getpid(), randHex(3))
+		convID = randUUID()
 	}
 
 	peer := os.Getenv("CLAUDE_PEERS_AGENT")
@@ -743,7 +751,7 @@ fi
 # ============================================================================
 # Stint 2 (pi): type a sentence containing headless Claude flags and verify recorded
 # ============================================================================
-SENT_P1="STINT_P1_BRAVO_UNIQUE claude -p --output-format stream-json --resume abc"
+SENT_P1="STINT_P1_BRAVO_UNIQUE claude -p --output-format stream-json --resume 00000000-0000-4000-8000-000000000abc"
 tmx send-keys -t "$P0" -l -- "$SENT_P1"
 tmx send-keys -t "$P0" Enter
 for _ in $(seq 1 80); do
@@ -883,7 +891,7 @@ fi
 
 # ============================================================================
 # Swap 2: pi -> claude (via `scripts/swap`) — also proves handover with
-# `claude -p --output-format stream-json --resume abc` keeps seat1's name
+# `claude -p --output-format stream-json --resume <uuid>` keeps seat1's name
 # ============================================================================
 swap2_rc=0
 bash "$SWAP_BIN" seat1 claude >"$H/logs/swap2.log" 2>&1 || swap2_rc=$?
@@ -892,7 +900,7 @@ if [ "$swap2_rc" -ne 0 ]; then
 fi
 read -r C2_PID C2_CONV < <(wait_claude_up seat1 "$C1_PID" || echo " ")
 if [ "$swap2_rc" -eq 0 ] && [ -n "$C2_PID" ] && [ "$C2_CONV" = "$CONV_ID" ] && \
-   grep -q 'claude -p --output-format stream-json --resume abc' "$H/logs/claude-handovers.jsonl" 2>/dev/null; then
+   grep -q 'claude -p --output-format stream-json --resume 00000000-0000-4000-8000-000000000abc' "$H/logs/claude-handovers.jsonl" 2>/dev/null; then
   ok "handover with headless/resume flags after -- kept seat1 name (conv=$C2_CONV)"
 else
   fail "handover with headless/resume flags failed (rc=$swap2_rc pid=$C2_PID conv=$C2_CONV)"

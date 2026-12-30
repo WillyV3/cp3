@@ -209,7 +209,7 @@ while [ "$idx" -lt "${#args[@]}" ]; do
   idx=$((idx + 1))
 done
 if [ -z "$CONV_ID" ]; then
-  CONV_ID="conv-$(date +%s)-$$-${RANDOM}"
+  CONV_ID=$(/usr/bin/python3 -I -c 'import uuid; print(uuid.uuid4())')
 fi
 
 PEER="${CLAUDE_PEERS_AGENT:-}"
@@ -458,7 +458,7 @@ start_decoy_watcher() {
       > "$HOME/.local/share/cp3/by-claude-pid/$dpid"
     jq -nc \
       --argjson pid "$dpid" \
-      --arg sid "decoy-conv-0000" \
+      --arg sid "00000000-0000-4000-8000-00000000deca" \
       --arg cwd "$cwd" \
       --arg kind "interactive" \
       --arg tmux "other:@99.%999" \

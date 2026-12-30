@@ -44,24 +44,42 @@ func TestHeadlessReason(t *testing.T) {
 }
 
 func TestResumeSessionID(t *testing.T) {
+	const (
+		lower = "12345678-9abc-def0-1234-56789abcdef0"
+		upper = "12345678-9ABC-DEF0-1234-56789ABCDEF0"
+		mixed = "a1B2c3D4-e5F6-4789-aBcD-0123456789eF"
+		other = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
+	)
 	cases := []struct {
 		args string
 		want string
 	}{
 		{"claude", ""},
-		{"claude --resume abc-123 --model opus", "abc-123"},
-		{"claude -r abc-123", "abc-123"},
-		{"claude --resume=abc-123 --chrome", "abc-123"},
-		{"claude -r=abc-123", "abc-123"},
-		{"claude --session-id uuid-1", "uuid-1"},
-		{"claude --session-id=uuid-1", "uuid-1"},
+		{"claude --resume " + lower + " --model opus", lower},
+		{"claude -r " + upper, upper},
+		{"claude --resume=" + mixed + " --chrome", mixed},
+		{"claude -r=" + lower, lower},
+		{"claude --session-id " + upper, upper},
+		{"claude --session-id=" + mixed, mixed},
+		// Non-UUID session names, search terms, and malformed values must be rejected.
+		{"claude --resume foo --model opus", ""},
+		{"claude -r my-session-name", ""},
+		{"claude --resume=conv-1798646209-1404193-e027ab", ""},
+		{"claude -r=abc-123", ""},
+		{"claude --session-id uuid-1", ""},
+		{"claude --session-id=uuid-1", ""},
+		{"claude --resume 12345678-9abc-def0-1234-56789abcdefg", ""},  // non-hex 'g'
+		{"claude --resume 12345678-9abc-def0-1234-56789abcdef", ""},   // too short
+		{"claude --resume 12345678-9abc-def0-1234-56789abcdef00", ""}, // too long
+		{"claude --resume 123456789abc-def0-1234-56789abcdef0", ""},   // missing hyphen
+		{"claude --resume 12345678-9abc-def01234-56789abcdef0", ""},   // wrong hyphen placement
 		{"claude --resume --model opus", ""},
-		{"claude --resume abc-123 --fork-session", ""},
-		{"claude --resume abc-123 -- --resume fake", "abc-123"},
-		{"claude -- --resume fake", ""},
-		{"claude --resume abc-123 -- --fork-session", "abc-123"},
-		{"claude --resume abc-123 -- claude -p --output-format stream-json --resume fake --fork-session", "abc-123"},
-		{"claude -- --resume fake --fork-session", ""},
+		{"claude --resume " + lower + " --fork-session", ""},
+		{"claude --resume " + lower + " -- --resume " + other, lower},
+		{"claude -- --resume " + other, ""},
+		{"claude --resume " + lower + " -- --fork-session", lower},
+		{"claude --resume " + lower + " -- claude -p --output-format stream-json --resume " + other + " --fork-session", lower},
+		{"claude -- --resume " + other + " --fork-session", ""},
 	}
 	for _, c := range cases {
 		if got := resumeSessionID(c.args); got != c.want {

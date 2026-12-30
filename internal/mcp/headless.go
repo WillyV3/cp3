@@ -61,8 +61,30 @@ func headlessReason(getenv func(string) string, args string) string {
 	return ""
 }
 
-// resumeSessionID returns the conversation id from a parent Claude command line
-// carrying --resume/-r/--session-id, or "" when absent or combined with
+// isUUID reports whether s is a standard 8-4-4-4-12 hexadecimal UUID (any case).
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// resumeSessionID returns the UUID conversation id from a parent Claude command
+// line carrying --resume/-r/--session-id, or "" when absent, not a UUID (Claude
+// also accepts session names and search terms there), or combined with
 // --fork-session. Lets a resumed Claude session claim its peer name under the
 // same session id as a swap placeholder without leaking extra env vars.
 func resumeSessionID(args string) string {
@@ -86,6 +108,9 @@ func resumeSessionID(args string) string {
 		case strings.HasPrefix(a, "--session-id="):
 			id = strings.TrimPrefix(a, "--session-id=")
 		}
+	}
+	if !isUUID(id) {
+		return ""
 	}
 	return id
 }
