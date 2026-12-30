@@ -19,6 +19,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { Type } from "typebox"
 import { execFile, spawn, type ChildProcess } from "node:child_process"
+import { mkdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { createInterface } from "node:readline"
 
 const CP3 = process.env.CP3_BIN ?? "cp3"
@@ -26,6 +29,20 @@ const FROM_ENV = process.env.CLAUDE_PEERS_AGENT ?? process.env.PEER_NAME ?? ""
 const NAME_ENTRY = "cp3-peer" // session-file entry: { agent: the name asked for }
 const STATUS_KEY = "cp3"
 const ROSTER_EVERY_MS = 15_000
+const SESSION_SYM = Symbol.for("cp3.peer.session")
+
+// Read CP3_SESSION once and strip it from process.env immediately so child
+// processes started from this seat's shell cannot claim the seat's name, while
+// reloads or session switches in the same process keep the value.
+function takeSession(): string {
+  const g = globalThis as Record<symbol, unknown>
+  if (typeof g[SESSION_SYM] === "string") return g[SESSION_SYM]
+  const v = process.env.CP3_SESSION ?? ""
+  delete process.env.CP3_SESSION
+  if (v) g[SESSION_SYM] = v
+  return v
+}
+const CP3_SESSION = takeSession()
 
 type Hello = { type: "hello"; agent: string }
 type Inbound = { id?: string; from?: string; content?: string; replyTo?: string; quote?: string }
@@ -34,8 +51,13 @@ type RosterRow = { name: string; up: boolean; pending: number; runtime?: string;
 export default function (pi: ExtensionAPI) {
   let sub: ChildProcess | undefined
   let roster: ReturnType<typeof setInterval> | undefined
+  let draftTimer: ReturnType<typeof setTimeout> | undefined
+  let unsubInput: (() => void) | undefined
   let me = "" // the name cp3 says we hold; empty until the hello line arrives
   let wanted = "" // the name this session asks for; empty leaves it to cp3
+  let busy = false
+  let lastDraft = false
+  let tmpSeq = 0
   // The session's ctx, until shutdown. pi throws on a ctx that outlived its
   // session, and a roster fetch can return after that: a headless run exited 1
   // with its work already done. Nothing writes to a ctx that is not this one.
@@ -44,8 +66,57 @@ export default function (pi: ExtensionAPI) {
     if (live?.hasUI) live.ui.setStatus(STATUS_KEY, text)
   }
 
+  const stateDir = () => join(homedir(), ".local", "share", "cp3", "by-pi-pid")
+  const statePath = () => join(stateDir(), String(process.pid))
+
+  const readDraft = (ctx: ExtensionContext | undefined): boolean => {
+    if (!ctx?.hasUI) return false
+    try {
+      return ctx.ui.getEditorText().trim().length > 0
+    } catch {
+      return false
+    }
+  }
+
+  const writeState = () => {
+    const ctx = live
+    if (!ctx) return
+    let tmp = ""
+    try {
+      const dir = stateDir()
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      const draft = readDraft(ctx)
+      lastDraft = draft
+      const payload = JSON.stringify({
+        pid: process.pid,
+        claimed: me,
+        wanted,
+        session_file: ctx.sessionManager.getSessionFile() ?? "",
+        session_id: ctx.sessionManager.getSessionId() ?? "",
+        cwd: ctx.cwd,
+        tmux_pane: process.env.TMUX_PANE ?? "",
+        busy,
+        draft,
+        sub_pid: sub?.pid ?? 0,
+      })
+      tmp = join(dir, `.${process.pid}.${++tmpSeq}.tmp`)
+      writeFileSync(tmp, payload + "\n", { mode: 0o600 })
+      renameSync(tmp, statePath())
+      tmp = ""
+    } catch {
+      if (tmp) {
+        try { unlinkSync(tmp) } catch {}
+      }
+    }
+  }
+
+  const removeState = () => {
+    try { unlinkSync(statePath()) } catch {}
+  }
+
   pi.on("session_start", async (event, ctx) => {
     live = ctx
+    busy = false
     // The name asked for is what is stored, never the name held: a fallback
     // taken after one collision must not become what every resume asks for.
     const stored = storedName(ctx)
@@ -56,14 +127,17 @@ export default function (pi: ExtensionAPI) {
     if (FROM_ENV && FROM_ENV !== stored && (!stored || event.reason === "startup")) pi.appendEntry(NAME_ENTRY, { agent: FROM_ENV })
     const args = ["subscribe", "--runtime", "pi", "--cwd", ctx.cwd]
     if (wanted) args.push("--agent", wanted)
+    if (CP3_SESSION) args.push("--session", CP3_SESSION)
     sub = spawn(CP3, args, { cwd: ctx.cwd, stdio: ["ignore", "pipe", "pipe"] })
     sub.on("error", (err) => status(`○ cp3 unavailable · ${err.message}`))
+    writeState()
 
     createInterface({ input: sub.stdout! }).on("line", (line) => {
       const msg = parse(line)
       if (!msg) return
       if ((msg as Hello).type === "hello") {
         me = (msg as Hello).agent
+        writeState()
         refreshStatus()
         return
       }
@@ -76,10 +150,40 @@ ${m.content}`, { deliverAs: "steer" })
     // the user looks instead of leaving a healthy-looking session that is deaf.
     sub.on("exit", (code) => {
       me = ""
+      writeState()
       status(`○ cp3 subscriber exited (${code})`)
     })
 
-    roster = setInterval(() => refreshStatus(), ROSTER_EVERY_MS)
+    if (ctx.hasUI && typeof ctx.ui.onTerminalInput === "function") {
+      unsubInput = ctx.ui.onTerminalInput(() => {
+        if (draftTimer) clearTimeout(draftTimer)
+        draftTimer = setTimeout(() => {
+          draftTimer = undefined
+          const nowDraft = readDraft(live)
+          if (nowDraft !== lastDraft) writeState()
+        }, 25)
+        return undefined
+      })
+    }
+
+    roster = setInterval(() => {
+      writeState()
+      refreshStatus()
+    }, ROSTER_EVERY_MS)
+  })
+
+  pi.on("agent_start", async () => {
+    busy = true
+    writeState()
+  })
+
+  pi.on("agent_settled", async () => {
+    busy = false
+    writeState()
+  })
+
+  pi.on("input", async () => {
+    writeState()
   })
 
   // The subscriber holds the peer name. If it outlives pi, the name stays "up"
@@ -89,9 +193,15 @@ ${m.content}`, { deliverAs: "steer" })
     live = undefined
     if (roster) clearInterval(roster)
     roster = undefined
+    if (draftTimer) clearTimeout(draftTimer)
+    draftTimer = undefined
+    unsubInput?.()
+    unsubInput = undefined
     sub?.removeAllListeners("exit") // we are ending it; pi's ctx is already gone
     sub?.kill()
     sub = undefined
+    removeState()
+    process.off("exit", stop)
   }
   pi.on("session_shutdown", async () => stop())
   process.on("exit", stop)
