@@ -25,6 +25,12 @@ func TestHeadlessReason(t *testing.T) {
 		{"cli env marker is a real session", env(map[string]string{"CLAUDE_CODE_ENTRYPOINT": "cli"}), "claude", ""},
 		{"pi child marker", env(map[string]string{"PI_CODING_AGENT": "true"}), "claude", "pi"},
 		{"explicit override", env(map[string]string{"CLAUDE_PEERS_EPHEMERAL": "1"}), "claude", "CLAUDE_PEERS_EPHEMERAL"},
+		{"-p after --", none, "claude --resume abc -- claude -p hi", ""},
+		{"--print after --", none, "claude --resume abc -- --print hi", ""},
+		{"stream-json after --", none, "claude --resume abc -- --output-format stream-json --input-format stream-json", ""},
+		{"all headless flags after --", none, "claude --resume real-id -- claude -p --output-format stream-json --resume abc --fork-session", ""},
+		{"-p before -- still headless", none, "claude -p -- hi", "-p"},
+		{"stream-json before -- still headless", none, "claude --output-format stream-json -- hi", "stream-json"},
 	}
 	for _, c := range cases {
 		got := headlessReason(c.getenv, c.args)
@@ -53,6 +59,9 @@ func TestResumeSessionID(t *testing.T) {
 		{"claude --resume abc-123 --fork-session", ""},
 		{"claude --resume abc-123 -- --resume fake", "abc-123"},
 		{"claude -- --resume fake", ""},
+		{"claude --resume abc-123 -- --fork-session", "abc-123"},
+		{"claude --resume abc-123 -- claude -p --output-format stream-json --resume fake --fork-session", "abc-123"},
+		{"claude -- --resume fake --fork-session", ""},
 	}
 	for _, c := range cases {
 		if got := resumeSessionID(c.args); got != c.want {

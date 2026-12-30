@@ -29,6 +29,19 @@ var parentArgs = func(pid int) string {
 // signals, any one is enough: the Agent SDK marks its child's environment,
 // pi marks every child it spawns, and a headless Claude's command line says
 // so. CLAUDE_PEERS_EPHEMERAL stays as the explicit override.
+// argsBeforeDoubleDash returns the portion of a ps-joined command line before
+// a standalone "--" separator, or the whole string when none is present.
+func argsBeforeDoubleDash(args string) string {
+	fields := strings.Fields(args)
+	for i, f := range fields {
+		if f == "--" {
+			fields = fields[:i]
+			break
+		}
+	}
+	return strings.Join(fields, " ")
+}
+
 func headlessReason(getenv func(string) string, args string) string {
 	switch {
 	case getenv("CLAUDE_PEERS_EPHEMERAL") != "":
@@ -38,11 +51,11 @@ func headlessReason(getenv func(string) string, args string) string {
 	case getenv("PI_CODING_AGENT") != "":
 		return "this Claude is pi's model backend (PI_CODING_AGENT set); the pi session is the peer"
 	}
-	a := " " + args + " "
+	a := " " + argsBeforeDoubleDash(args) + " "
 	switch {
 	case strings.Contains(a, " --output-format stream-json "), strings.Contains(a, " --input-format stream-json "):
 		return "this Claude is headless (stream-json)"
-	case strings.Contains(a, " -p "), strings.Contains(a, " --print "), strings.HasSuffix(a, " -p  "), strings.HasSuffix(a, " --print  "):
+	case strings.Contains(a, " -p "), strings.Contains(a, " --print "):
 		return "this Claude is headless (-p)"
 	}
 	return ""
@@ -53,13 +66,10 @@ func headlessReason(getenv func(string) string, args string) string {
 // --fork-session. Lets a resumed Claude session claim its peer name under the
 // same session id as a swap placeholder without leaking extra env vars.
 func resumeSessionID(args string) string {
-	fields := strings.Fields(args)
+	fields := strings.Fields(argsBeforeDoubleDash(args))
 	var id string
 	for i := 0; i < len(fields); i++ {
 		a := fields[i]
-		if a == "--" {
-			break
-		}
 		if a == "--fork-session" || strings.HasPrefix(a, "--fork-session=") {
 			return ""
 		}

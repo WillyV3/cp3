@@ -209,6 +209,9 @@ func cmdRun(args []string) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case a == "--":
+			rest = append(rest, args[i:]...)
+			i = len(args)
 		case a == "--as" || a == "--name":
 			if i+1 < len(args) {
 				os.Setenv("CLAUDE_PEERS_AGENT", args[i+1])
