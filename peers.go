@@ -483,23 +483,9 @@ func (c *Client) lease(ctx context.Context, p Peer) (holder *Peer, fresh bool, e
 		_, err = kv.Update(ctx, p.Agent, val, entry.Revision())
 	}
 	if err != nil {
-		return nil, false, fmt.Errorf("lease %s: %w", p.Agent, err)
+		return nil, fresh, fmt.Errorf("lease %s: %w", p.Agent, err)
 	}
 	return nil, fresh, nil
-}
-
-// unlease gives up p's lease if it is still p's.
-func (c *Client) unlease(p Peer) {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	kv, err := c.leaseBucket(ctx)
-	if err != nil {
-		return
-	}
-	var h Peer
-	if e, err := kv.Get(ctx, p.Agent); err == nil && json.Unmarshal(e.Value(), &h) == nil && h.Session == p.Session && p.Session != "" {
-		kv.Delete(ctx, p.Agent, jetstream.LastRevision(e.Revision()))
-	}
 }
 
 func (c *Client) leaseBucket(ctx context.Context) (jetstream.KeyValue, error) {
@@ -634,21 +620,34 @@ func (c *Client) Claim(ctx context.Context, p Peer) (_ *Peer, err error) {
 	if p.Host == "" {
 		p.Host, p.Boot = hostID(), bootID()
 	}
-	// A claim that fails must not leave the name leased to this session: the
-	// name would then be refused to everyone else for the length of the lease.
-	took := false
+	// A claim that fails must not leave the name leased or present for this
+	// session: a write cancelled after reaching the server, or a failed
+	// register publish, would leave a ghost on the roster or a 12h lease.
+	tookLease, tookPresence := false, false
 	defer func() {
-		if err != nil && took {
-			c.unlease(p)
+		if err == nil || p.Session == "" || (!tookLease && !tookPresence) {
+			return
+		}
+		rctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if tookPresence {
+			deleteOwned(rctx, kv, p.Agent, p.Session)
+		}
+		if tookLease {
+			if leases, lerr := c.leaseBucket(rctx); lerr == nil {
+				deleteOwned(rctx, leases, p.Agent, p.Session)
+			}
 		}
 	}()
 	// Each pass reads the name and writes against what it read. A write that
 	// loses to someone else's reads again; three losses in a row is an error.
 	for range 3 {
 		var write func(jetstream.KeyValue, []byte) error
+		freshPresence := false
 		entry, err := kv.Get(ctx, p.Agent)
 		switch {
 		case errors.Is(err, jetstream.ErrKeyNotFound):
+			freshPresence = true
 			write = func(kv jetstream.KeyValue, val []byte) error {
 				_, err := kv.Create(ctx, p.Agent, val)
 				return err
@@ -657,9 +656,11 @@ func (c *Client) Claim(ctx context.Context, p Peer) (_ *Peer, err error) {
 			return nil, fmt.Errorf("kv get %s: %w", p.Agent, err)
 		default:
 			var holder Peer
-			if json.Unmarshal(entry.Value(), &holder) == nil && holder.Session != p.Session && !holder.deadFor(p) {
+			readable := json.Unmarshal(entry.Value(), &holder) == nil
+			if readable && holder.Session != p.Session && !holder.deadFor(p) {
 				return &holder, ErrNameTaken
 			}
+			freshPresence = !readable || holder.Session != p.Session
 			write = func(kv jetstream.KeyValue, val []byte) error {
 				_, err := kv.Update(ctx, p.Agent, val, entry.Revision())
 				return err
@@ -668,17 +669,21 @@ func (c *Client) Claim(ctx context.Context, p Peer) (_ *Peer, err error) {
 		holder, fresh, err := c.lease(ctx, p)
 		if errors.Is(err, jetstream.ErrKeyExists) {
 			continue
-		} else if err != nil {
+		}
+		tookLease = tookLease || fresh
+		if err != nil {
 			return holder, err
 		}
-		took = took || fresh
 		if _, err := c.ensureInbox(ctx, p.Agent); err != nil {
 			return nil, err
 		}
 		if err := c.writePresence(ctx, p, write); errors.Is(err, jetstream.ErrKeyExists) {
 			continue
-		} else if err != nil {
-			return nil, err
+		} else {
+			tookPresence = tookPresence || freshPresence
+			if err != nil {
+				return nil, err
+			}
 		}
 		return nil, c.publish(ctx, "peers.lifecycle.register", EventRegister, p.Agent, p)
 	}
