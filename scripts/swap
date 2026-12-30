@@ -1,0 +1,2 @@
+#!/usr/bin/env bash
+exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/peer-roll.sh" "${@:3}" --to "${2:?usage: swap <peer> pi|claude}" "${1:?usage: swap <peer> pi|claude}"

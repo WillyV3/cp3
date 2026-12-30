@@ -81,6 +81,8 @@ assert_flags "stops at positional prompt" "--dangerously-skip-permissions --mode
 assert_flags "mixed dropped and kept flags" "--channels plugin:foo --permission-mode=acceptEdits" \
   --session-id s1 -r=old --fork-session --from-pr 7 --teleport t1 \
   --channels plugin:foo --permission-mode=acceptEdits
+assert_flags "stops at -- before handover prompt" "--allowedTools Bash --model opus" \
+  --resume conv-1 --allowedTools Bash --model opus -- "<engine-handover>" --ignored
 
 # ---------------------------------------------------------------------------
 # (b) resolve_tmux_pane on private server (-L prtest -f /dev/null)
@@ -206,6 +208,52 @@ if [ "$sigs" = "$expected_sigs" ]; then
   ok "configured_mcp_sigs: drops generic launchers and keeps specific servers"
 else
   fail "configured_mcp_sigs: unexpected output: [$sigs]"
+fi
+
+# ---------------------------------------------------------------------------
+# (e) check_pi_prompt_box_empty against captured real pi screens
+# ---------------------------------------------------------------------------
+if check_pi_prompt_box_empty < "$SCRIPT_DIR/testdata/pi-screen-idle.ansi" >/dev/null; then
+  ok "check_pi_prompt_box_empty: captured idle pi screen -> 0"
+else
+  fail "check_pi_prompt_box_empty: captured idle pi screen should exit 0"
+fi
+
+pi_draft=""
+if pi_draft=$(check_pi_prompt_box_empty < "$SCRIPT_DIR/testdata/pi-screen-draft.ansi"); then
+  fail "check_pi_prompt_box_empty: captured draft pi screen should exit 1"
+else
+  if [[ "$pi_draft" == *"unsent pi draft"* ]]; then
+    ok "check_pi_prompt_box_empty: captured draft pi screen -> 1 ('$pi_draft')"
+  else
+    fail "check_pi_prompt_box_empty: captured draft pi screen returned unexpected '$pi_draft'"
+  fi
+fi
+
+pi_busy=""
+if pi_busy=$(check_pi_prompt_box_empty < "$SCRIPT_DIR/testdata/pi-screen-busy.ansi"); then
+  fail "check_pi_prompt_box_empty: captured busy pi screen should exit 1"
+else
+  if [[ "$pi_busy" == busy:*Working* ]]; then
+    ok "check_pi_prompt_box_empty: captured busy pi screen -> 1 ('$pi_busy')"
+  else
+    fail "check_pi_prompt_box_empty: captured busy pi screen returned unexpected '$pi_busy'"
+  fi
+fi
+
+if printf 'not a pi screen at all\n' | check_pi_prompt_box_empty >/dev/null; then
+  fail "check_pi_prompt_box_empty: unrecognized screen should fail closed"
+else
+  ok "check_pi_prompt_box_empty: unrecognized screen fails closed -> 1"
+fi
+
+# ---------------------------------------------------------------------------
+# (f) engine-handover.py selftest
+# ---------------------------------------------------------------------------
+if /usr/bin/python3 -I "$SCRIPT_DIR/engine-handover.py" selftest >/dev/null; then
+  ok "engine-handover.py: selftest"
+else
+  fail "engine-handover.py: selftest failed"
 fi
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"

@@ -143,6 +143,27 @@ Optional, not installed with cp3:
   that peer, and returns once it is on the network. Comes with `/spawn-peer`
   and `/kill-peer` commands for Claude Code.
 
+## Swapping engines (Claude Code <-> pi)
+
+A live seat in a tmux pane can switch between Claude Code and pi without
+losing its peer name, pane, queued mail, or conversation history:
+
+```sh
+scripts/swap <peer> pi             # Claude Code -> pi (wrapper for peer-roll.sh --to pi <peer>)
+scripts/swap <peer> claude         # pi -> Claude Code
+scripts/peer-roll.sh --dry-run --to pi <peer>
+```
+
+On the first move to pi, `CP3_CLAUDE_TO_PI` (or `claude-to-pi` on `PATH`)
+converts the Claude transcript into a new pi session. Later moves pass only
+the unseen turns via `scripts/engine-handover.py` (capped at 100 KB UTF-8,
+never editing either engine's transcript). A `cp3 register` placeholder holds
+the name across the restart so no rival can claim it and waiting mail queues
+for the new engine. Extra pi flags come from `CP3_PI_ARGS` or
+`~/.config/cp3/pi-args`. Seat metadata (`engine`, `pi_session`, and delta
+marks) is stored in `~/.local/share/cp3/saved-peers.json` via `cp3 seat`, so
+`cp3 save` and `cp3 restore` preserve swapped pi seats across restarts.
+
 ## Operations
 
 ```sh
