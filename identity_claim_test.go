@@ -90,3 +90,45 @@ func TestClaimWithFallback(t *testing.T) {
 		t.Fatalf("self re-claim: %q %v", got.Agent, err)
 	}
 }
+
+// Sessions whose ids share a prefix (e.g. s-<pid> sharing "s-12") must not
+// exhaust fallback at the 4-char tag: escalate to 8 chars, then the full
+// sanitized session id, trimming the base when needed to stay within 32 chars.
+func TestClaimWithFallbackSessionTagEscalation(t *testing.T) {
+	s := runServer(t)
+	c := newClient(t, s)
+	ctx := context.Background()
+
+	cases := []struct {
+		name string
+		peer Peer
+		want string
+	}{
+		{"base holder", Peer{Agent: "seat1", Machine: "host1", Session: "s-120001"}, "seat1"},
+		{"machine holder", Peer{Agent: "seat1", Machine: "host1", Session: "s-120002"}, "seat1-host1"},
+		{"4-char tag holder", Peer{Agent: "seat1", Machine: "host1", Session: "s-120003"}, "seat1-s-12"},
+		{"4-char collision escalates to 8", Peer{Agent: "seat1", Machine: "host1", Session: "s-123456aa"}, "seat1-s-123456"},
+		{"8-char collision escalates to full id", Peer{Agent: "seat1", Machine: "host1", Session: "s-123456bb99"}, "seat1-s-123456bb99"},
+		{"oversize session id capped at 32", Peer{Agent: "seat1", Machine: "host1", Session: "s-123456-aaaa-bbbb-cccc-dddddddddddd"}, "s-123456-aaaa-bbbb-cccc-dddddddd"},
+		{"long base holder", Peer{Agent: "seat1-long-workspace-name", Machine: "host1", Session: "s-990001"}, "seat1-long-workspace-name"},
+		{"long base machine holder", Peer{Agent: "seat1-long-workspace-name", Machine: "host1", Session: "s-990002"}, "seat1-long-workspace-name-host1"},
+		{"long base 4-char holder", Peer{Agent: "seat1-long-workspace-name", Machine: "host1", Session: "s-990003"}, "seat1-long-workspace-name-s-99"},
+		{"long base 8-char capped at 32", Peer{Agent: "seat1-long-workspace-name", Machine: "host1", Session: "s-998877aa"}, "seat1-long-workspace-na-s-998877"},
+		{"long base full id capped at 32", Peer{Agent: "seat1-long-workspace-name", Machine: "host1", Session: "s-998877bb99"}, "seat1-long-workspac-s-998877bb99"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := c.ClaimWithFallback(ctx, tc.peer)
+			if err != nil {
+				t.Fatalf("ClaimWithFallback(%+v) failed: %v", tc.peer, err)
+			}
+			if got.Agent != tc.want {
+				t.Fatalf("ClaimWithFallback(%+v) = %q, want %q", tc.peer, got.Agent, tc.want)
+			}
+			if err := validRecipient(got.Agent); err != nil {
+				t.Fatalf("claimed name %q is not a valid recipient: %v", got.Agent, err)
+			}
+		})
+	}
+}

@@ -64,6 +64,8 @@ func MarkerPath(cwd string) string {
 	return ""
 }
 
+const maxNameLen = 32
+
 // SanitizeName makes a string safe as a NATS subject token (names ride in
 // peers.msg.<name>): lowercase, [a-z0-9_-] only, everything else collapses to
 // a single '-', trimmed, capped at 32 chars. Returns "" if nothing survives.
@@ -83,8 +85,8 @@ func SanitizeName(s string) string {
 		}
 	}
 	out := strings.Trim(b.String(), "-")
-	if len(out) > 32 {
-		out = strings.Trim(out[:32], "-")
+	if len(out) > maxNameLen {
+		out = strings.Trim(out[:maxNameLen], "-")
 	}
 	return out
 }

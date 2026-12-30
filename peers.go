@@ -697,8 +697,9 @@ func (c *Client) Claim(ctx context.Context, p Peer) (_ *Peer, err error) {
 // machine-qualified name: "coordinator" taken -> "coordinator-macbook1". That is
 // deterministic and says WHERE the twin lives (the usual cause: the same
 // synced project dir open on two machines). If even that is taken (same dir
-// twice on one machine), a short session tag breaks the tie. Returns the Peer
-// actually registered.
+// twice on one machine), a session tag breaks the tie: first 4 chars, then 8,
+// then the full sanitized session id (trimming the base if needed to stay
+// within the 32-char name limit). Returns the Peer actually registered.
 func (c *Client) ClaimWithFallback(ctx context.Context, p Peer) (Peer, error) {
 	holder, err := c.Claim(ctx, p)
 	if err == nil {
@@ -726,15 +727,38 @@ func (c *Client) ClaimWithFallback(ctx context.Context, p Peer) (Peer, error) {
 			return p, err
 		}
 	}
-	tag := p.Session
-	if len(tag) > 4 {
-		tag = tag[:4]
+	if full := SanitizeName(p.Session); full != "" {
+		var tried string
+		for _, n := range [...]int{4, 8, len(full)} {
+			tag := full
+			if len(tag) > n {
+				tag = strings.TrimRight(tag[:n], "-")
+			}
+			name := base + "-" + tag
+			if len(name) > maxNameLen {
+				if keep := maxNameLen - 1 - len(tag); keep > 0 {
+					if prefix := strings.TrimRight(base[:min(len(base), keep)], "-"); prefix != "" {
+						name = prefix + "-" + tag
+					} else {
+						name = tag
+					}
+				} else {
+					name = tag
+				}
+			}
+			if name == tried {
+				continue
+			}
+			tried = name
+			p.Agent = name
+			if _, err = c.Claim(ctx, p); err == nil {
+				return p, nil
+			} else if !errors.Is(err, ErrNameTaken) {
+				return p, err
+			}
+		}
 	}
-	p.Agent = base + "-" + SanitizeName(tag)
-	if _, err := c.Claim(ctx, p); err != nil {
-		return p, fmt.Errorf("all fallbacks for %q taken (holder: %s on %s): %w", base, holder.Session, holder.Machine, err)
-	}
-	return p, nil
+	return p, fmt.Errorf("all fallbacks for %q taken (holder: %s on %s): %w", base, holder.Session, holder.Machine, err)
 }
 
 // SetSummary updates an agent's presence summary (re-puts the KV record and
