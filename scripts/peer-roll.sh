@@ -483,7 +483,7 @@ find_running_helpers() {
   local root_pid=$1 cwd=$2 engine=${3:-claude}
   local mcp_sigs
   mcp_sigs=$(configured_mcp_sigs "$cwd")
-  ps -eo pid=,ppid=,stat=,args= | awk -v root="$root_pid" -v sigs="$mcp_sigs" -v eng="$engine" '
+  ps -eww -o pid=,ppid=,stat=,args= | awk -v root="$root_pid" -v sigs="$mcp_sigs" -v eng="$engine" '
     BEGIN {
       nsigs = split(sigs, sig_arr, "\n")
     }
@@ -1267,7 +1267,11 @@ build_claude_cmd() {
     printf -v qho '%q' "$ho_file"
     out="${out} -- \"\$(cat ${qho})\""
   fi
-  printf 'cd %s && %s' "$QUOTED_CWD" "$out"
+  if [ -n "$TO_ENGINE" ]; then
+    printf 'cd %s && env -u CLAUDE_SESSION_ID -u CP3_RELOADED %s' "$QUOTED_CWD" "$out"
+  else
+    printf 'cd %s && %s' "$QUOTED_CWD" "$out"
+  fi
 }
 
 build_pi_cmd() {
@@ -1584,13 +1588,13 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$OLD_PID" = "$OLD_PANE_PID" ]; then
     if [ "$SH_BASE" = "bash" ] || [ "$SH_BASE" = "zsh" ]; then
       # shellcheck disable=SC2016
       tmx respawn-pane -k -t "$PANE_ID" -c "$SEAT_CWD" "${RESPAWN_ENV[@]}" \
-        "$SH_BIN" -ic 'ho="$1"; shift; cmd="$1"; shift; "$cmd" "$@" -- "$(cat "$ho")"; exec "$SHELL" -i' \
+        "$SH_BIN" -ic 'unset CLAUDE_SESSION_ID CP3_RELOADED; ho="$1"; shift; cmd="$1"; shift; "$cmd" "$@" -- "$(cat "$ho")"; exec "$SHELL" -i' \
         _ "$HANDOVER_FILE" "$LAUNCH_BIN" "${LAUNCH_ARGS[@]}" || \
         die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC); recover manually with: $RECOVERY_LINE"
     else
       # shellcheck disable=SC2016
       tmx respawn-pane -k -t "$PANE_ID" -c "$SEAT_CWD" "${RESPAWN_ENV[@]}" \
-        /bin/sh -c 'ho="$1"; shift; cmd="$1"; shift; "$cmd" "$@" -- "$(cat "$ho")"; exec "${SHELL:-/bin/sh}"' \
+        /bin/sh -c 'unset CLAUDE_SESSION_ID CP3_RELOADED; ho="$1"; shift; cmd="$1"; shift; "$cmd" "$@" -- "$(cat "$ho")"; exec "${SHELL:-/bin/sh}"' \
         _ "$HANDOVER_FILE" "$LAUNCH_BIN" "${LAUNCH_ARGS[@]}" || \
         die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC); recover manually with: $RECOVERY_LINE"
     fi
@@ -1598,13 +1602,13 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$OLD_PID" = "$OLD_PANE_PID" ]; then
     if [ "$SH_BASE" = "bash" ] || [ "$SH_BASE" = "zsh" ]; then
       # shellcheck disable=SC2016
       tmx respawn-pane -k -t "$PANE_ID" -c "$SEAT_CWD" "${RESPAWN_ENV[@]}" \
-        "$SH_BIN" -ic '"$0" "$@"; exec "$SHELL" -i' \
+        "$SH_BIN" -ic 'unset CLAUDE_SESSION_ID CP3_RELOADED; "$0" "$@"; exec "$SHELL" -i' \
         "$LAUNCH_BIN" "${LAUNCH_ARGS[@]}" || \
         die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC); recover manually with: $RECOVERY_LINE"
     else
       # shellcheck disable=SC2016
       tmx respawn-pane -k -t "$PANE_ID" -c "$SEAT_CWD" "${RESPAWN_ENV[@]}" \
-        /bin/sh -c '"$0" "$@"; exec "${SHELL:-/bin/sh}"' \
+        /bin/sh -c 'unset CLAUDE_SESSION_ID CP3_RELOADED; "$0" "$@"; exec "${SHELL:-/bin/sh}"' \
         "$LAUNCH_BIN" "${LAUNCH_ARGS[@]}" || \
         die_step 3 restart "FAILED — tmux respawn-pane failed for $PANE_ID ($PANE_LOC); recover manually with: $RECOVERY_LINE"
     fi

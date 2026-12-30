@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"os/exec"
 	"strings"
 	"testing"
 )
@@ -85,5 +86,22 @@ func TestResumeSessionID(t *testing.T) {
 		if got := resumeSessionID(c.args); got != c.want {
 			t.Errorf("resumeSessionID(%q) = %q, want %q", c.args, got, c.want)
 		}
+	}
+}
+
+func TestParentArgsNotTruncatedByColumns(t *testing.T) {
+	const wantUUID = "12345678-9abc-def0-1234-56789abcdef0"
+	cmd := exec.Command("/bin/sh", "-c", "sleep 30; true", "claude", "--dangerously-skip-permissions", "--allowedTools", "Bash", "--resume", wantUUID)
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	t.Setenv("COLUMNS", "40")
+	got := parentArgs(cmd.Process.Pid)
+	if id := resumeSessionID(got); id != wantUUID {
+		t.Fatalf("under COLUMNS=40: parentArgs=%q -> resumeSessionID=%q, want %q", got, id, wantUUID)
 	}
 }

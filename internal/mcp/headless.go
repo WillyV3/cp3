@@ -9,7 +9,7 @@ import (
 // parentArgs is the launching Claude's command line, "" when it cannot be
 // read. ps, not /proc, so it works on macOS too. A variable for tests.
 var parentArgs = func(pid int) string {
-	out, err := exec.Command("ps", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
+	out, err := exec.Command("ps", "-ww", "-o", "args=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return ""
 	}

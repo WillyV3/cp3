@@ -7,6 +7,28 @@
 
 set -euo pipefail
 
+# Re-exec inside a clean environment (env -i with an explicit allowlist) so
+# caller shell variables (CLAUDE_SESSION_ID, CLAUDE_PROJECT_DIR, CLAUDECODE,
+# CP3_RELOADED, COLUMNS, PYTHON*, etc.) cannot leak into the scratch world.
+if [ "${SWAP_E2E_CLEAN_ENV:-0}" != "1" ]; then
+  _clean_env=(
+    "SWAP_E2E_CLEAN_ENV=1"
+    "PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}"
+    "HOME=${HOME:-}"
+    "USER=${USER:-$(id -un)}"
+    "LOGNAME=${LOGNAME:-$(id -un)}"
+    "TERM=${TERM:-xterm-256color}"
+    "LANG=${LANG:-C.UTF-8}"
+  )
+  for _k in LC_ALL TMPDIR GOCACHE GOMODCACHE GOPATH GOROOT XDG_CACHE_HOME; do
+    if [ -n "${!_k:-}" ]; then
+      _clean_env+=("${_k}=${!_k}")
+    fi
+  done
+  exec env -i "${_clean_env[@]}" bash "$0" "$@"
+fi
+unset SWAP_E2E_CLEAN_ENV
+
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/.." && pwd)
 PEER_ROLL="$REPO_ROOT/scripts/peer-roll.sh"
@@ -405,7 +427,7 @@ export CP3_PI_ARGS="--no-extensions -e $PEER_EXT -e $STUB_PROVIDER -e $H/helper-
 
 # Minimal self-contained claude-to-pi converter for the scratch environment.
 cat > "$H/bin/claude-to-pi" <<'CONV'
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 import json, os, sys, time, uuid
 
 c_path, cwd = sys.argv[1], sys.argv[2]
@@ -476,6 +498,7 @@ PIWRAP
 chmod +x "$H/bin/pi"
 
 # Scratch Unix socket listener for Claude's inbox socket (logs delivered mail).
+# Inbox.Post writes a JSON line and closes without reading, so survive EOF/broken pipes.
 /usr/bin/python3 -I -c '
 import os, socket, sys
 sock_path, log_path = sys.argv[1], sys.argv[2]
@@ -485,11 +508,23 @@ s.bind(sock_path)
 s.listen(16)
 while True:
     conn, _ = s.accept()
-    data = conn.recv(65536)
-    with open(log_path, "ab") as f:
-        f.write(data + b"\n---MSG---\n")
-    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-    conn.close()
+    try:
+        chunks = []
+        while True:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        with open(log_path, "ab") as f:
+            f.write(data + b"\n---MSG---\n")
+    except OSError:
+        pass
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
 ' "$H/inbox.sock" "$H/logs/claude-inbox.log" &
 INBOX_PID=$!
 
@@ -518,6 +553,28 @@ PASS=0
 FAIL=0
 ok() { PASS=$((PASS + 1)); printf 'ok: %s\n' "$1"; }
 fail() { FAIL=$((FAIL + 1)); printf 'FAIL: %s\n' "$1" >&2; }
+
+dump_failure_diag() {
+  local label=$1
+  {
+    printf '=== failure diag (%s) ===\n' "$label"
+    printf -- '--- pane %s screen ---\n' "${P0:-?}"
+    tmx capture-pane -t "$P0" -p 2>/dev/null || true
+    printf -- '--- cp3 peers --json ---\n'
+    "$H/bin/cp3" peers --json 2>/dev/null || true
+    printf -- '--- cp3 mcp logs ---\n'
+    local f
+    shopt -s nullglob
+    for f in "$H/logs"/mcp-*.err "$H/logs"/mcp-*.out; do
+      if [ -s "$f" ]; then
+        printf '[%s]\n' "$(basename "$f")"
+        tail -n 40 "$f" 2>/dev/null || true
+      fi
+    done
+    shopt -u nullglob
+    printf '=== end failure diag (%s) ===\n' "$label"
+  } >&2
+}
 
 # Prepare a dirty git workdir (proves dirty git tree does NOT refuse --to).
 WORK="$H/work/seat1"
@@ -696,6 +753,7 @@ wait "$GAP_WATCHER" 2>/dev/null || true
 
 if [ "$swap1_rc" -ne 0 ]; then
   cat "$H/logs/swap1.log" >&2
+  dump_failure_diag "swap1 claude->pi"
 fi
 
 read -r P1_PID PI_SESS < <(wait_pi_up seat1 || echo " ")
@@ -813,7 +871,7 @@ fi
 tmx send-keys -t "$P0" -l -- "/spawn-helper"
 tmx send-keys -t "$P0" Enter
 for _ in $(seq 1 40); do
-  if ps -eo ppid=,args= | awk -v p="$P1_PID" '$1 == p && $0 ~ /sleep 60/ { found=1 } END { exit !found }'; then
+  if ps -eww -o ppid=,args= | awk -v p="$P1_PID" '$1 == p && $0 ~ /sleep 60/ { found=1 } END { exit !found }'; then
     break
   fi
   sleep 0.1
@@ -823,7 +881,7 @@ rc=0; out=$(bash "$PEER_ROLL" --to claude seat1 2>&1) || rc=$?
 tmx send-keys -t "$P0" -l -- "/kill-helper"
 tmx send-keys -t "$P0" Enter
 for _ in $(seq 1 40); do
-  if ! ps -eo ppid=,args= | awk -v p="$P1_PID" '$1 == p && $0 ~ /sleep 60/ { found=1 } END { exit !found }'; then
+  if ! ps -eww -o ppid=,args= | awk -v p="$P1_PID" '$1 == p && $0 ~ /sleep 60/ { found=1 } END { exit !found }'; then
     break
   fi
   sleep 0.1
@@ -897,6 +955,7 @@ swap2_rc=0
 bash "$SWAP_BIN" seat1 claude >"$H/logs/swap2.log" 2>&1 || swap2_rc=$?
 if [ "$swap2_rc" -ne 0 ]; then
   cat "$H/logs/swap2.log" >&2
+  dump_failure_diag "swap2 pi->claude"
 fi
 read -r C2_PID C2_CONV < <(wait_claude_up seat1 "$C1_PID" || echo " ")
 if [ "$swap2_rc" -eq 0 ] && [ -n "$C2_PID" ] && [ "$C2_CONV" = "$CONV_ID" ] && \
@@ -922,6 +981,7 @@ swap3_rc=0
 bash "$SWAP_BIN" seat1 pi >"$H/logs/swap3.log" 2>&1 || swap3_rc=$?
 if [ "$swap3_rc" -ne 0 ]; then
   cat "$H/logs/swap3.log" >&2
+  dump_failure_diag "swap3 claude->pi"
 fi
 read -r P2_PID PI_SESS2 < <(wait_pi_up seat1 "$P1_PID" || echo " ")
 wait_pi_idle "$P2_PID" || true
@@ -1182,6 +1242,10 @@ fi
 wait_pi_idle "$P3_PID" || true
 back_to_claude_rc=0
 bash "$SWAP_BIN" seat1 claude >"$H/logs/back-to-claude.log" 2>&1 || back_to_claude_rc=$?
+if [ "$back_to_claude_rc" -ne 0 ]; then
+  cat "$H/logs/back-to-claude.log" >&2
+  dump_failure_diag "down-save back-to-claude"
+fi
 read -r C3_PID C3_CONV < <(wait_claude_up seat1 "$C2_PID" || echo " ")
 seat_after_c3=$("$H/bin/cp3" seat seat1 2>/dev/null || echo '{}')
 c3_seat_ok=$(jq -r --arg id "$CONV_ID" --arg ps "$PI_SESS" --arg cs "$EXP_C_SEEN" \
@@ -1269,6 +1333,7 @@ else
   fail "m. pre-existing seat1-pi broke swap (to_pi=$twin_to_pi_rc to_claude=$twin_to_claude_rc alive=$twin_still_alive up=$twin_still_up)"
   cat "$H/logs/twin-to-pi.log" >&2 || true
   cat "$H/logs/twin-to-claude.log" >&2 || true
+  dump_failure_diag "m twin swap"
 fi
 
 # ============================================================================

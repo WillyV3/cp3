@@ -370,5 +370,32 @@ else
   fail "check_pi_pane_ready: busy=false draft=false has_ui=true should pass"
 fi
 
+# ---------------------------------------------------------------------------
+# (h) find_running_helpers ignores cp3 mcp even under narrow COLUMNS=40
+# ---------------------------------------------------------------------------
+LONG_MCP_DIR="$TMPDIR_TEST/very-long-directory-name-for-ps-truncation-check"
+mkdir -p "$LONG_MCP_DIR"
+cat > "$LONG_MCP_DIR/cp3" <<'EOF'
+#!/usr/bin/python3 -I
+import time
+time.sleep(30)
+EOF
+chmod +x "$LONG_MCP_DIR/cp3"
+bash -c '"$1" mcp; true' _ "$LONG_MCP_DIR/cp3" &
+HELPER_PARENT=$!
+for _ in $(seq 1 20); do
+  ps -eww -o ppid=,args= | awk -v p="$HELPER_PARENT" '$1 == p { found=1 } END { exit !found }' && break
+  sleep 0.1
+done
+helpers_narrow=$(COLUMNS=40 HOME="$TMPDIR_TEST" find_running_helpers "$HELPER_PARENT" "$TMPDIR_TEST" claude || true)
+pkill -P "$HELPER_PARENT" 2>/dev/null || true
+kill -TERM "$HELPER_PARENT" 2>/dev/null || true
+wait "$HELPER_PARENT" 2>/dev/null || true
+if [ -z "$helpers_narrow" ]; then
+  ok "find_running_helpers: recognizes long-path cp3 mcp under COLUMNS=40"
+else
+  fail "find_running_helpers: truncated cp3 mcp under COLUMNS=40: $helpers_narrow"
+fi
+
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

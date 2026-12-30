@@ -11,7 +11,7 @@ import (
 // processInfo reports a live process's parent pid and command line, or
 // (0, "") when it is gone. A variable so tests can describe a stand-in.
 var processInfo = func(pid int) (ppid int, args string) {
-	out, err := exec.Command("ps", "-o", "ppid=,args=", "-p", strconv.Itoa(pid)).Output()
+	out, err := exec.Command("ps", "-ww", "-o", "ppid=,args=", "-p", strconv.Itoa(pid)).Output()
 	if err != nil {
 		return 0, ""
 	}
