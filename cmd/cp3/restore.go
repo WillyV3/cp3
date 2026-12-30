@@ -37,6 +37,7 @@ type savedPeer struct {
 	PiSession  string   `json:"pi_session,omitempty"`
 	ClaudeSeen string   `json:"claude_seen,omitempty"`
 	PiSeen     string   `json:"pi_seen,omitempty"`
+	Down       bool     `json:"down,omitempty"`
 }
 
 func (p savedPeer) effectiveEngine() string {
@@ -69,7 +70,8 @@ type piSeatState struct {
 	Cwd         string `json:"cwd"`
 	TmuxPane    string `json:"tmux_pane"`
 	Busy        bool   `json:"busy"`
-	Draft       bool   `json:"draft"`
+	Draft       *bool  `json:"draft"`
+	HasUI       *bool  `json:"has_ui,omitempty"`
 	SubPID      int    `json:"sub_pid,omitempty"`
 }
 
@@ -491,14 +493,14 @@ func writeRecord(path string, rec savedRecord) error {
 }
 
 func runSave(w io.Writer) error {
-	claudePeers, err := collectPeers()
-	if err != nil {
-		return err
-	}
-	piSeats := livePiSeats()
-
 	var peers []savedPeer
-	err = withRecordLock(func() error {
+	err := withRecordLock(func() error {
+		claudePeers, err := collectPeers()
+		if err != nil {
+			return err
+		}
+		piSeats := livePiSeats()
+
 		prevRec, rerr := loadRecord()
 		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
 			// If existing file is corrupt, continue with empty prev map rather than blocking save.
@@ -567,6 +569,23 @@ func runSave(w io.Writer) error {
 		if len(peers) == 0 {
 			return errNoSessions
 		}
+
+		// Preserve swapped seats (entries with a pi_session) that are currently down
+		// so a periodic save during a crash or failed swap does not drop their Claude
+		// id, flags, or marks.
+		for _, prev := range prevRec.Peers {
+			if prev.Name == "" || haveName[prev.Name] || prev.PiSession == "" {
+				continue
+			}
+			kept := prev
+			if kept.Flags == nil {
+				kept.Flags = []string{}
+			}
+			kept.Down = true
+			haveName[kept.Name] = true
+			peers = append(peers, kept)
+		}
+
 		return writeRecord(recordPath(), savedRecord{Saved: time.Now(), Peers: peers})
 	})
 	if err != nil {
@@ -577,7 +596,11 @@ func runSave(w io.Writer) error {
 		if p.Session != "" {
 			where = fmt.Sprintf("%s:%d.%d", p.Session, p.Window, p.Pane)
 		}
-		fmt.Fprintf(w, "saved %s  %s  %s\n", labelOf(p), shortID(p.ID), where)
+		if p.Down {
+			fmt.Fprintf(w, "saved %s  %s  %s (down)\n", labelOf(p), shortID(p.ID), where)
+		} else {
+			fmt.Fprintf(w, "saved %s  %s  %s\n", labelOf(p), shortID(p.ID), where)
+		}
 	}
 	fmt.Fprintf(w, "%d peer(s) saved to %s\n", len(peers), recordPath())
 	if missed := unsavedNames(peers); len(missed) > 0 {
@@ -609,6 +632,9 @@ func applySeatKV(p *savedPeer, kv string) error {
 			p.Engine = ""
 		} else {
 			p.Engine = v
+		}
+		if v == "claude" || v == "pi" {
+			p.Down = false
 		}
 	case "pi_session":
 		p.PiSession = v
@@ -919,7 +945,7 @@ func piRestoreEnv(p savedPeer) []string {
 	if p.ID != "" {
 		env = append(env, "CP3_SESSION="+p.ID)
 	}
-	for _, k := range []string{"NATS_URL", "NATS_TOKEN", "NATS_TOKEN_FILE", "NATS_CREDS", "CP3_BIN", "PI_CODING_AGENT_DIR", "STUB_PORT"} {
+	for _, k := range []string{"NATS_URL", "NATS_TOKEN", "NATS_TOKEN_FILE", "NATS_CREDS", "CP3_BIN", "PI_CODING_AGENT_DIR"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
@@ -1036,6 +1062,10 @@ func restorePeers(w io.Writer, rec savedRecord, dry bool) ([]startedPeer, error)
 	var started []startedPeer
 	for _, p := range rec.Peers {
 		head := fmt.Sprintf("%s (%s):", labelOf(p), shortID(p.ID))
+		if p.Down {
+			fmt.Fprintln(w, head, "skip, seat was down at last save")
+			continue
+		}
 		if p.effectiveEngine() == "pi" {
 			if (p.PiSession != "" && runningPi[p.PiSession]) || (p.Name != "" && runningPiName[p.Name]) {
 				fmt.Fprintln(w, head, "skip, already running")

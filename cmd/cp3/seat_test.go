@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func (e testEnv) piStateFile(t *testing.T, st piSeatState) {
@@ -297,5 +299,219 @@ exec sleep 300
 	skipOut, skipStarted := restoreText(t, false)
 	if len(skipStarted) != 0 || !strings.Contains(skipOut, "skip, already running") {
 		t.Fatalf("expected skip when pi seat is live: started=%v out=%s", skipStarted, skipOut)
+	}
+}
+
+func TestSaveKeepsDownSwappedSeatsAndRestoreSkips(t *testing.T) {
+	e := newEnv(t)
+	cwdA := t.TempDir()
+	cwdB := t.TempDir()
+	cwdG := t.TempDir()
+	cwdO := t.TempDir()
+
+	writeTestRecord(t,
+		savedPeer{
+			Name: "alpha", ID: idAlpha, Cwd: cwdA, Flags: []string{"--chrome"},
+			Session: "work", Window: 0, Pane: 0,
+			PiSession: "/sessions/alpha.jsonl", ClaudeSeen: "c-1", PiSeen: "p-1",
+		},
+		savedPeer{
+			Name: "beta", ID: idBeta, Cwd: cwdB, Flags: []string{"--model", "opus"},
+			Session: "work", Window: 0, Pane: 1,
+			Engine: "pi", PiSession: "/sessions/beta.jsonl", ClaudeSeen: "c-2", PiSeen: "p-2",
+		},
+		savedPeer{
+			Name: "gamma", ID: "gamma-0000-0000-0000-000000000000", Cwd: cwdG, Flags: []string{},
+		},
+	)
+
+	// Only "other" is live; alpha (claude with pi_session), beta (pi), and gamma (unswapped) are down.
+	otherPID := startFakeClaude(t, "--chrome")
+	e.sessionFile(t, otherPID, "other-0000-0000-0000-000000000000", cwdO, "")
+	e.stateFile(t, otherPID, "other")
+
+	var buf bytes.Buffer
+	if err := runSave(&buf); err != nil {
+		t.Fatalf("runSave: %v", err)
+	}
+
+	raw, err := os.ReadFile(recordPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Peers []map[string]any `json:"peers"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]map[string]any{}
+	for _, p := range doc.Peers {
+		if n, _ := p["name"].(string); n != "" {
+			byName[n] = p
+		}
+	}
+	if _, ok := byName["gamma"]; ok {
+		t.Fatalf("unswapped down peer gamma should be dropped: %+v", byName["gamma"])
+	}
+	for _, tc := range []struct {
+		name, id, piSess, cSeen, pSeen, engine string
+	}{
+		{"alpha", idAlpha, "/sessions/alpha.jsonl", "c-1", "p-1", ""},
+		{"beta", idBeta, "/sessions/beta.jsonl", "c-2", "p-2", "pi"},
+	} {
+		p, ok := byName[tc.name]
+		if !ok {
+			t.Fatalf("down swapped seat %s was dropped by save; got peers=%v", tc.name, doc.Peers)
+		}
+		if down, _ := p["down"].(bool); !down {
+			t.Fatalf("seat %s expected down=true, got %+v", tc.name, p)
+		}
+		if p["id"] != tc.id || p["pi_session"] != tc.piSess || p["claude_seen"] != tc.cSeen || p["pi_seen"] != tc.pSeen {
+			t.Fatalf("seat %s lost metadata: %+v", tc.name, p)
+		}
+		eng, _ := p["engine"].(string)
+		if eng != tc.engine {
+			t.Fatalf("seat %s engine=%q, want %q", tc.name, eng, tc.engine)
+		}
+	}
+
+	// cp3 restore must skip down entries and say so in output.
+	restOut, started := restoreText(t, false)
+	if len(started) != 0 {
+		t.Fatalf("restore should skip down seats, started=%+v out=%s", started, restOut)
+	}
+	if !strings.Contains(strings.ToLower(restOut), "down") {
+		t.Fatalf("restore output should mention down skip:\n%s", restOut)
+	}
+
+	// `cp3 seat --set` with an engine clears down.
+	if _, err := setSeat("alpha", []string{"engine=claude"}); err != nil {
+		t.Fatalf("setSeat alpha: %v", err)
+	}
+	raw2, _ := os.ReadFile(recordPath())
+	var doc2 struct {
+		Peers []map[string]any `json:"peers"`
+	}
+	_ = json.Unmarshal(raw2, &doc2)
+	for _, p := range doc2.Peers {
+		if p["name"] == "alpha" {
+			if down, _ := p["down"].(bool); down {
+				t.Fatalf("setSeat engine=claude did not clear down on alpha: %+v", p)
+			}
+		}
+	}
+
+	// Seat being live again + save clears down.
+	betaPID := startFakeClaude(t)
+	e.piStateFile(t, piSeatState{
+		PID: betaPID, Claimed: "beta", SessionFile: "/sessions/beta.jsonl",
+		SessionID: "s-beta", Cwd: cwdB,
+	})
+	if err := runSave(&bytes.Buffer{}); err != nil {
+		t.Fatalf("runSave after beta live: %v", err)
+	}
+	raw3, _ := os.ReadFile(recordPath())
+	var doc3 struct {
+		Peers []map[string]any `json:"peers"`
+	}
+	_ = json.Unmarshal(raw3, &doc3)
+	for _, p := range doc3.Peers {
+		if p["name"] == "beta" {
+			if down, _ := p["down"].(bool); down {
+				t.Fatalf("runSave did not clear down on live beta: %+v", p)
+			}
+		}
+	}
+}
+
+func TestSaveCollectsLiveSessionsInsideRecordLock(t *testing.T) {
+	e := newEnv(t)
+	cwd := t.TempDir()
+
+	// Start alpha as live Claude (started directly so we can reap it cleanly).
+	claudeCmd := exec.Command(liveBin, "--chrome")
+	if err := claudeCmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = claudeCmd.Process.Kill(); _ = claudeCmd.Wait() })
+	claudePID := claudeCmd.Process.Pid
+	e.sessionFile(t, claudePID, idAlpha, cwd, "")
+	e.stateFile(t, claudePID, "alpha")
+	writeTestRecord(t, savedPeer{Name: "alpha", ID: idAlpha, Cwd: cwd, Flags: []string{"--chrome"}})
+
+	// Hold the record lock (simulating a swap finishing and committing its seat).
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- withRecordLock(func() error {
+			close(locked)
+			<-release
+			// Swap finishes while holding the lock: old Claude exits, new pi is live, record updated.
+			_ = claudeCmd.Process.Kill()
+			_ = claudeCmd.Wait()
+			piPID := startFakeClaude(t)
+			e.piStateFile(t, piSeatState{
+				PID: piPID, Claimed: "alpha", SessionFile: "/sessions/alpha-swapped.jsonl",
+				SessionID: "pi-new", Cwd: cwd,
+			})
+			rec := savedRecord{
+				Saved: time.Now(),
+				Peers: []savedPeer{{
+					Name: "alpha", ID: idAlpha, Cwd: cwd, Flags: []string{"--chrome"},
+					Engine: "pi", PiSession: "/sessions/alpha-swapped.jsonl",
+					ClaudeSeen: "c-99", PiSeen: "p-99",
+				}},
+			}
+			return writeRecord(recordPath(), rec)
+		})
+	}()
+	<-locked
+
+	// Start runSave while the lock is held.
+	saveDone := make(chan error, 1)
+	go func() {
+		saveDone <- runSave(&bytes.Buffer{})
+	}()
+
+	// Give runSave enough time to reach the lock (or take a stale snapshot if outside the lock).
+	time.Sleep(100 * time.Millisecond)
+	close(release)
+
+	if err := <-lockDone; err != nil {
+		t.Fatalf("lock holder error: %v", err)
+	}
+	if err := <-saveDone; err != nil {
+		t.Fatalf("runSave error: %v", err)
+	}
+
+	got, ok, err := getSeat("alpha")
+	if err != nil || !ok {
+		t.Fatalf("getSeat alpha: ok=%v err=%v", ok, err)
+	}
+	if got.Engine != "pi" || got.PiSession != "/sessions/alpha-swapped.jsonl" || got.ClaudeSeen != "c-99" || got.PiSeen != "p-99" {
+		t.Fatalf("runSave overwrote swap with stale snapshot: %+v", got)
+	}
+}
+
+func TestPiRestoreEnvExcludesTestVars(t *testing.T) {
+	t.Setenv("STUB_PORT", "19999")
+	t.Setenv("NATS_URL", "nats://127.0.0.2:4222")
+	env := piRestoreEnv(savedPeer{Name: "alpha", ID: idAlpha})
+	var hasNATS, hasStub bool
+	for _, kv := range env {
+		if kv == "NATS_URL=nats://127.0.0.2:4222" {
+			hasNATS = true
+		}
+		if strings.HasPrefix(kv, "STUB_PORT=") {
+			hasStub = true
+		}
+	}
+	if !hasNATS {
+		t.Fatalf("expected NATS_URL in piRestoreEnv, got %v", env)
+	}
+	if hasStub {
+		t.Fatalf("production piRestoreEnv must not include STUB_PORT, got %v", env)
 	}
 }
