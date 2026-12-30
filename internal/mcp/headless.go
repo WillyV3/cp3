@@ -47,3 +47,35 @@ func headlessReason(getenv func(string) string, args string) string {
 	}
 	return ""
 }
+
+// resumeSessionID returns the conversation id from a parent Claude command line
+// carrying --resume/-r/--session-id, or "" when absent or combined with
+// --fork-session. Lets a resumed Claude session claim its peer name under the
+// same session id as a swap placeholder without leaking extra env vars.
+func resumeSessionID(args string) string {
+	fields := strings.Fields(args)
+	var id string
+	for i := 0; i < len(fields); i++ {
+		a := fields[i]
+		if a == "--" {
+			break
+		}
+		if a == "--fork-session" || strings.HasPrefix(a, "--fork-session=") {
+			return ""
+		}
+		switch {
+		case a == "--resume" || a == "-r" || a == "--session-id":
+			if i+1 < len(fields) && !strings.HasPrefix(fields[i+1], "-") {
+				id = fields[i+1]
+				i++
+			}
+		case strings.HasPrefix(a, "--resume="):
+			id = strings.TrimPrefix(a, "--resume=")
+		case strings.HasPrefix(a, "-r="):
+			id = strings.TrimPrefix(a, "-r=")
+		case strings.HasPrefix(a, "--session-id="):
+			id = strings.TrimPrefix(a, "--session-id=")
+		}
+	}
+	return id
+}

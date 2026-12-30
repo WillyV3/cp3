@@ -26,13 +26,24 @@ import (
 // the session NAME and the window/pane INDEXES: the @N and %N ids die with the
 // tmux server, which is the event this exists to survive.
 type savedPeer struct {
-	Name    string   `json:"name"`
-	ID      string   `json:"id"`
-	Cwd     string   `json:"cwd"`
-	Flags   []string `json:"flags"`
-	Session string   `json:"session,omitempty"`
-	Window  int      `json:"window,omitempty"`
-	Pane    int      `json:"pane,omitempty"`
+	Name       string   `json:"name"`
+	ID         string   `json:"id"`
+	Cwd        string   `json:"cwd"`
+	Flags      []string `json:"flags"`
+	Session    string   `json:"session,omitempty"`
+	Window     int      `json:"window,omitempty"`
+	Pane       int      `json:"pane,omitempty"`
+	Engine     string   `json:"engine,omitempty"`
+	PiSession  string   `json:"pi_session,omitempty"`
+	ClaudeSeen string   `json:"claude_seen,omitempty"`
+	PiSeen     string   `json:"pi_seen,omitempty"`
+}
+
+func (p savedPeer) effectiveEngine() string {
+	if p.Engine == "" {
+		return "claude"
+	}
+	return p.Engine
 }
 
 type savedRecord struct {
@@ -45,6 +56,57 @@ func recordPath() string { return filepath.Join(boot.DataDir(), "saved-peers.jso
 // launcherPath is the cp3 binary the restored panes run. A var so tests can
 // point it at a freshly built binary instead of the test executable.
 var launcherPath = os.Executable
+
+// piLauncherPath resolves the pi binary for restoring pi seats. A var for tests.
+var piLauncherPath = func() (string, error) { return exec.LookPath("pi") }
+
+type piSeatState struct {
+	PID         int    `json:"pid"`
+	Claimed     string `json:"claimed"`
+	Wanted      string `json:"wanted,omitempty"`
+	SessionFile string `json:"session_file"`
+	SessionID   string `json:"session_id"`
+	Cwd         string `json:"cwd"`
+	TmuxPane    string `json:"tmux_pane"`
+	Busy        bool   `json:"busy"`
+	Draft       bool   `json:"draft"`
+	SubPID      int    `json:"sub_pid,omitempty"`
+}
+
+func piStateDir() string { return filepath.Join(boot.DataDir(), "by-pi-pid") }
+
+func livePiSeats() []piSeatState {
+	ents, err := os.ReadDir(piStateDir())
+	if err != nil {
+		return nil
+	}
+	var out []piSeatState
+	for _, e := range ents {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+			continue
+		}
+		filePID, err := strconv.Atoi(e.Name())
+		if err != nil || !pidAlive(filePID) {
+			continue
+		}
+		b, err := os.ReadFile(filepath.Join(piStateDir(), e.Name()))
+		if err != nil {
+			continue
+		}
+		var st piSeatState
+		if json.Unmarshal(b, &st) != nil {
+			continue
+		}
+		if st.PID == 0 {
+			st.PID = filePID
+		}
+		if st.PID != filePID || !pidAlive(st.PID) || st.Claimed == "" {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
 
 var errNoSessions = errors.New("no live Claude session found; the existing record (if any) is untouched")
 
@@ -238,6 +300,8 @@ func resumeFlags(args []string) []string {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
+		case a == "--":
+			return out
 		case a == "--resume" || a == "-r" || a == "--session-id" || a == "--from-pr" || a == "--teleport":
 			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				i++
@@ -296,7 +360,14 @@ func tmuxPosition(pid int, field string) (session string, window, pane int, err 
 	if i < 0 {
 		return "", 0, 0, fmt.Errorf("no pane id in %q", field)
 	}
-	out, err := tmux("display-message", "-p", "-t", field[i+1:], "#{window_index}:#{pane_index}:#{pane_pid}:#{session_name}")
+	return tmuxPositionByPane(pid, field[i+1:])
+}
+
+func tmuxPositionByPane(pid int, paneID string) (session string, window, pane int, err error) {
+	if !strings.HasPrefix(paneID, "%") {
+		return "", 0, 0, fmt.Errorf("invalid pane id %q", paneID)
+	}
+	out, err := tmux("display-message", "-p", "-t", paneID, "#{window_index}:#{pane_index}:#{pane_pid}:#{session_name}")
 	if err != nil {
 		return "", 0, 0, err
 	}
@@ -309,7 +380,7 @@ func tmuxPosition(pid int, field string) (session string, window, pane int, err 
 	// The pane id is only unique inside one tmux server. If this server's pane
 	// of that id is not an ancestor of the session, it is somebody else's pane.
 	if panePID, _ := strconv.Atoi(f[2]); !descendsFrom(pid, panePID) {
-		return "", 0, 0, fmt.Errorf("pane %s of this tmux server does not hold pid %d", field[i+1:], pid)
+		return "", 0, 0, fmt.Errorf("pane %s of this tmux server does not hold pid %d", paneID, pid)
 	}
 	if window, err = strconv.Atoi(f[0]); err != nil {
 		return "", 0, 0, err
@@ -362,6 +433,37 @@ func collectPeers() ([]savedPeer, error) {
 	return peers, nil
 }
 
+func withRecordLock(fn func() error) error {
+	path := recordPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	lockPath := filepath.Join(filepath.Dir(path), "saved-peers.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	return fn()
+}
+
+func updateRecord(fn func(rec *savedRecord) error) error {
+	return withRecordLock(func() error {
+		rec, err := loadRecord()
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		if err := fn(&rec); err != nil {
+			return err
+		}
+		return writeRecord(recordPath(), rec)
+	})
+}
+
 func writeRecord(path string, rec savedRecord) error {
 	b, err := json.MarshalIndent(rec, "", "  ")
 	if err != nil {
@@ -389,14 +491,85 @@ func writeRecord(path string, rec savedRecord) error {
 }
 
 func runSave(w io.Writer) error {
-	peers, err := collectPeers()
+	claudePeers, err := collectPeers()
 	if err != nil {
 		return err
 	}
-	if len(peers) == 0 {
-		return errNoSessions
-	}
-	if err := writeRecord(recordPath(), savedRecord{Saved: time.Now(), Peers: peers}); err != nil {
+	piSeats := livePiSeats()
+
+	var peers []savedPeer
+	err = withRecordLock(func() error {
+		prevRec, rerr := loadRecord()
+		if rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			// If existing file is corrupt, continue with empty prev map rather than blocking save.
+			prevRec = savedRecord{}
+		}
+		prevByName := map[string]savedPeer{}
+		for _, p := range prevRec.Peers {
+			if p.Name != "" {
+				prevByName[p.Name] = p
+			}
+		}
+
+		haveName := map[string]bool{}
+		for _, p := range claudePeers {
+			if p.Name != "" {
+				if prev, ok := prevByName[p.Name]; ok {
+					p.PiSession = prev.PiSession
+					p.ClaudeSeen = prev.ClaudeSeen
+					p.PiSeen = prev.PiSeen
+				}
+				haveName[p.Name] = true
+			}
+			peers = append(peers, p)
+		}
+
+		for _, ps := range piSeats {
+			if haveName[ps.Claimed] {
+				continue
+			}
+			// A pi session with no previous entry is not a seat that was swapped: leave it out.
+			prev, ok := prevByName[ps.Claimed]
+			if !ok {
+				continue
+			}
+			flags := prev.Flags
+			if flags == nil {
+				flags = []string{}
+			}
+			cwd := ps.Cwd
+			if cwd == "" {
+				cwd = prev.Cwd
+			}
+			piSess := ps.SessionFile
+			if piSess == "" {
+				piSess = prev.PiSession
+			}
+			p := savedPeer{
+				Name:       ps.Claimed,
+				ID:         prev.ID,
+				Cwd:        cwd,
+				Flags:      flags,
+				Engine:     "pi",
+				PiSession:  piSess,
+				ClaudeSeen: prev.ClaudeSeen,
+				PiSeen:     prev.PiSeen,
+			}
+			if ps.TmuxPane != "" {
+				if sess, win, pn, terr := tmuxPositionByPane(ps.PID, ps.TmuxPane); terr == nil {
+					p.Session, p.Window, p.Pane = sess, win, pn
+				}
+			}
+			haveName[ps.Claimed] = true
+			peers = append(peers, p)
+		}
+
+		if len(peers) == 0 {
+			return errNoSessions
+		}
+		return writeRecord(recordPath(), savedRecord{Saved: time.Now(), Peers: peers})
+	})
+	if err != nil {
 		return err
 	}
 	for _, p := range peers {
@@ -411,6 +584,157 @@ func runSave(w io.Writer) error {
 		fmt.Fprintf(w, "NOT saved, no Claude session file (agent-team teammates have none): %s\n", strings.Join(missed, ", "))
 	}
 	return nil
+}
+
+type multiStringFlag []string
+
+func (m *multiStringFlag) String() string     { return strings.Join(*m, ",") }
+func (m *multiStringFlag) Set(v string) error { *m = append(*m, v); return nil }
+
+func applySeatKV(p *savedPeer, kv string) error {
+	k, v, ok := strings.Cut(kv, "=")
+	if !ok {
+		return fmt.Errorf("expected key=value, got %q", kv)
+	}
+	switch k {
+	case "id":
+		p.ID = v
+	case "cwd":
+		p.Cwd = v
+	case "engine":
+		if v != "" && v != "claude" && v != "pi" {
+			return fmt.Errorf("invalid engine %q (want claude or pi)", v)
+		}
+		if v == "claude" {
+			p.Engine = ""
+		} else {
+			p.Engine = v
+		}
+	case "pi_session":
+		p.PiSession = v
+	case "claude_seen":
+		p.ClaudeSeen = v
+	case "pi_seen":
+		p.PiSeen = v
+	case "session":
+		p.Session = v
+	case "window":
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid window %q: %w", v, err)
+		}
+		p.Window = n
+	case "pane":
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return fmt.Errorf("invalid pane %q: %w", v, err)
+		}
+		p.Pane = n
+	case "flags_json":
+		var flags []string
+		if err := json.Unmarshal([]byte(v), &flags); err != nil {
+			return fmt.Errorf("invalid flags_json: %w", err)
+		}
+		if flags == nil {
+			flags = []string{}
+		}
+		p.Flags = flags
+	default:
+		return fmt.Errorf("unknown seat field %q", k)
+	}
+	return nil
+}
+
+func getSeat(name string) (savedPeer, bool, error) {
+	var found savedPeer
+	var ok bool
+	err := withRecordLock(func() error {
+		rec, err := loadRecord()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		for _, p := range rec.Peers {
+			if p.Name == name {
+				found = p
+				ok = true
+				return nil
+			}
+		}
+		return nil
+	})
+	return found, ok, err
+}
+
+func setSeat(name string, pairs []string) (savedPeer, error) {
+	var updated savedPeer
+	err := updateRecord(func(rec *savedRecord) error {
+		idx := -1
+		for i := range rec.Peers {
+			if rec.Peers[i].Name == name {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			rec.Peers = append(rec.Peers, savedPeer{Name: name, Flags: []string{}})
+			idx = len(rec.Peers) - 1
+		}
+		if rec.Peers[idx].Flags == nil {
+			rec.Peers[idx].Flags = []string{}
+		}
+		for _, kv := range pairs {
+			if err := applySeatKV(&rec.Peers[idx], kv); err != nil {
+				return err
+			}
+		}
+		rec.Saved = time.Now()
+		updated = rec.Peers[idx]
+		return nil
+	})
+	return updated, err
+}
+
+func cmdSeat(args []string) {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Fprintln(os.Stderr, "usage: cp3 seat <name> [--set key=value ...]")
+		if len(args) == 0 {
+			os.Exit(2)
+		}
+		return
+	}
+	name := args[0]
+	fs := flag.NewFlagSet("seat", flag.ExitOnError)
+	var sets multiStringFlag
+	fs.Var(&sets, "set", "set field key=value (repeatable)")
+	fs.Parse(args[1:])
+	if fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "seat: unexpected extra arguments:", strings.Join(fs.Args(), " "))
+		os.Exit(2)
+	}
+	if len(sets) == 0 {
+		p, ok, err := getSeat(name)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "seat:", err)
+			os.Exit(1)
+		}
+		if !ok {
+			fmt.Fprintf(os.Stderr, "seat: %q not found\n", name)
+			os.Exit(1)
+		}
+		out, _ := json.Marshal(p)
+		fmt.Println(string(out))
+		return
+	}
+	p, err := setSeat(name, sets)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "seat:", err)
+		os.Exit(1)
+	}
+	out, _ := json.Marshal(p)
+	fmt.Println(string(out))
 }
 
 // unsavedNames lists the peer names held by a live cp3 MCP server on this
@@ -484,7 +808,14 @@ func runArgs(name string, claude []string) []string {
 // launchArgv is the argument list of `tmux respawn-pane`; each element reaches
 // the pane's process as-is, so nothing needs quoting.
 func launchArgv(pane, cwd, cp3 string, run []string) []string {
+	return launchArgvEnv(pane, cwd, nil, cp3, run)
+}
+
+func launchArgvEnv(pane, cwd string, envPairs []string, bin string, args []string) []string {
 	argv := []string{"respawn-pane", "-k", "-t", pane, "-c", cwd}
+	for _, kv := range envPairs {
+		argv = append(argv, "-e", kv)
+	}
 	sh := os.Getenv("SHELL")
 	if b := filepath.Base(sh); b == "bash" || b == "zsh" {
 		argv = append(argv, sh, "-ic", `"$0" "$@"; exec "$SHELL" -i`)
@@ -493,8 +824,107 @@ func launchArgv(pane, cwd, cp3 string, run []string) []string {
 		// run the program under /bin/sh and land in $SHELL afterwards.
 		argv = append(argv, "/bin/sh", "-c", `"$0" "$@"; exec "${SHELL:-/bin/sh}"`)
 	}
-	argv = append(argv, cp3)
-	return append(argv, run...)
+	argv = append(argv, bin)
+	return append(argv, args...)
+}
+
+func splitShellArgs(s string) []string {
+	var out []string
+	var cur strings.Builder
+	inWord := false
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case quote == '\'':
+			if c == '\'' {
+				quote = 0
+			} else {
+				cur.WriteByte(c)
+			}
+		case quote == '"':
+			if c == '"' {
+				quote = 0
+			} else if c == '\\' && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+			} else {
+				cur.WriteByte(c)
+			}
+		case c == '\'' || c == '"':
+			quote = c
+			inWord = true
+		case c == '\\' && i+1 < len(s):
+			i++
+			cur.WriteByte(s[i])
+			inWord = true
+		case c == ' ' || c == '\t' || c == '\n' || c == '\r':
+			if inWord {
+				out = append(out, cur.String())
+				cur.Reset()
+				inWord = false
+			}
+		default:
+			cur.WriteByte(c)
+			inWord = true
+		}
+	}
+	if inWord {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+func piArgsFromConfig() []string {
+	if raw := strings.TrimSpace(os.Getenv("CP3_PI_ARGS")); raw != "" {
+		return splitShellArgs(raw)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(home, ".config", "cp3", "pi-args"))
+	if err != nil {
+		return nil
+	}
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && !strings.HasPrefix(line, "#") {
+			return splitShellArgs(line)
+		}
+	}
+	return nil
+}
+
+func manualPiCommand(cwd, name, id string, args []string) string {
+	var env []string
+	if name != "" {
+		env = append(env, "CLAUDE_PEERS_AGENT="+shQuote(name))
+	}
+	if id != "" {
+		env = append(env, "CP3_SESSION="+shQuote(id))
+	}
+	parts := append(env, "pi")
+	for _, a := range args {
+		parts = append(parts, shQuote(a))
+	}
+	return "cd " + shQuote(cwd) + " && " + strings.Join(parts, " ")
+}
+
+func piRestoreEnv(p savedPeer) []string {
+	var env []string
+	if p.Name != "" {
+		env = append(env, "CLAUDE_PEERS_AGENT="+p.Name)
+	}
+	if p.ID != "" {
+		env = append(env, "CP3_SESSION="+p.ID)
+	}
+	for _, k := range []string{"NATS_URL", "NATS_TOKEN", "NATS_TOKEN_FILE", "NATS_CREDS", "CP3_BIN", "PI_CODING_AGENT_DIR", "STUB_PORT"} {
+		if v := os.Getenv(k); v != "" {
+			env = append(env, k+"="+v)
+		}
+	}
+	return env
 }
 
 var shellWord = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
@@ -569,7 +999,10 @@ func restorePeers(w io.Writer, rec savedRecord, dry bool) ([]startedPeer, error)
 	if err != nil {
 		return nil, err
 	}
+	piLive := livePiSeats()
 	running := map[string]bool{}
+	runningPi := map[string]bool{}
+	runningPiName := map[string]bool{}
 	named := map[string]string{} // name held by a live session here -> its conversation
 	for _, s := range live {
 		if s.ID != "" {
@@ -589,9 +1022,83 @@ func restorePeers(w io.Writer, rec savedRecord, dry bool) ([]startedPeer, error)
 			}
 		}
 	}
+	for _, ps := range piLive {
+		if ps.SessionFile != "" {
+			runningPi[ps.SessionFile] = true
+		}
+		if ps.Claimed != "" {
+			runningPiName[ps.Claimed] = true
+			if _, ok := named[ps.Claimed]; !ok {
+				named[ps.Claimed] = ps.SessionID
+			}
+		}
+	}
 	var started []startedPeer
 	for _, p := range rec.Peers {
 		head := fmt.Sprintf("%s (%s):", labelOf(p), shortID(p.ID))
+		if p.effectiveEngine() == "pi" {
+			if (p.PiSession != "" && runningPi[p.PiSession]) || (p.Name != "" && runningPiName[p.Name]) {
+				fmt.Fprintln(w, head, "skip, already running")
+				continue
+			}
+			if other, ok := named[p.Name]; ok && p.Name != "" {
+				fmt.Fprintf(w, "%s skip, %s is running here as another conversation (%s); the record is older than it\n", head, p.Name, shortID(other))
+				continue
+			}
+			if st, err := os.Stat(p.Cwd); err != nil || !st.IsDir() {
+				fmt.Fprintln(w, head, "skip, directory no longer exists:", p.Cwd)
+				continue
+			}
+			hasPiSess := false
+			if p.PiSession != "" {
+				if st, err := os.Stat(p.PiSession); err == nil && !st.IsDir() {
+					hasPiSess = true
+				}
+			}
+			var piArgs []string
+			how := "resuming pi session"
+			if hasPiSess {
+				piArgs = append(piArgs, "--session", p.PiSession)
+			} else {
+				how = "started fresh (pi): session file missing"
+			}
+			piArgs = append(piArgs, piArgsFromConfig()...)
+			if p.Session == "" {
+				fmt.Fprintln(w, head, "no tmux position recorded, not started; run:", manualPiCommand(p.Cwd, p.Name, p.ID, piArgs))
+				continue
+			}
+			pl, err := place(p, dry)
+			if err != nil {
+				fmt.Fprintln(w, head, "skip, tmux failed:", err)
+				continue
+			}
+			if pl.skip != "" {
+				fmt.Fprintln(w, head, "skip,", pl.skip)
+				continue
+			}
+			if dry {
+				fmt.Fprintf(w, "%s would start in %s, %s\n", head, pl.desc, how)
+				continue
+			}
+			piBin, err := piLauncherPath()
+			if err != nil {
+				fmt.Fprintln(w, head, "skip, pi not found on PATH:", err)
+				continue
+			}
+			if _, err := tmux(launchArgvEnv(pl.pane, p.Cwd, piRestoreEnv(p), piBin, piArgs)...); err != nil {
+				fmt.Fprintln(w, head, "skip, could not start:", err)
+				continue
+			}
+			where, err := tmux("display-message", "-p", "-t", pl.pane, "#{session_name}:#{window_index}.#{pane_index}")
+			if err != nil {
+				where = pl.pane
+			}
+			fmt.Fprintf(w, "%s started in %s, %s\n", head, where, how)
+			if p.Name != "" {
+				started = append(started, startedPeer{p.Name, where})
+			}
+			continue
+		}
 		if running[p.ID] {
 			fmt.Fprintln(w, head, "skip, already running")
 			continue

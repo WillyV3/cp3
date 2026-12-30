@@ -36,3 +36,27 @@ func TestHeadlessReason(t *testing.T) {
 		}
 	}
 }
+
+func TestResumeSessionID(t *testing.T) {
+	cases := []struct {
+		args string
+		want string
+	}{
+		{"claude", ""},
+		{"claude --resume abc-123 --model opus", "abc-123"},
+		{"claude -r abc-123", "abc-123"},
+		{"claude --resume=abc-123 --chrome", "abc-123"},
+		{"claude -r=abc-123", "abc-123"},
+		{"claude --session-id uuid-1", "uuid-1"},
+		{"claude --session-id=uuid-1", "uuid-1"},
+		{"claude --resume --model opus", ""},
+		{"claude --resume abc-123 --fork-session", ""},
+		{"claude --resume abc-123 -- --resume fake", "abc-123"},
+		{"claude -- --resume fake", ""},
+	}
+	for _, c := range cases {
+		if got := resumeSessionID(c.args); got != c.want {
+			t.Errorf("resumeSessionID(%q) = %q, want %q", c.args, got, c.want)
+		}
+	}
+}

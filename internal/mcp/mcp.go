@@ -379,7 +379,8 @@ func Run() {
 	if old := yieldOlderSibling(parentPID); old != 0 {
 		logf("stopped stale server pid %d left by this Claude session's earlier connection", old)
 	}
-	ephemeralWhy := headlessReason(os.Getenv, parentArgs(parentPID))
+	pArgs := parentArgs(parentPID)
+	ephemeralWhy := headlessReason(os.Getenv, pArgs)
 	inbox, hasInbox := InboxFromEnv()
 	if ephemeralWhy == "" && !hasInbox {
 		// A Claude Code without the inbox socket cannot be shown a message.
@@ -398,10 +399,17 @@ func Run() {
 		}
 		machine = m
 	}
+	sessID := os.Getenv("CLAUDE_SESSION_ID")
+	if sessID == "" {
+		sessID = resumeSessionID(pArgs)
+	}
+	if sessID == "" {
+		sessID = newSession()
+	}
 	s, missed := newServer(ctx, c, newTransport(), sessionEnv{
 		cwd:       cwd,
 		machine:   machine,
-		session:   env("CLAUDE_SESSION_ID", newSession()),
+		session:   sessID,
 		asName:    asFlag(),
 		parentPID: parentPID,
 		ephemeral: ephemeralWhy != "",
