@@ -399,13 +399,7 @@ func Run() {
 		}
 		machine = m
 	}
-	sessID := os.Getenv("CLAUDE_SESSION_ID")
-	if sessID == "" {
-		sessID = resumeSessionID(pArgs)
-	}
-	if sessID == "" {
-		sessID = newSession()
-	}
+	sessID := resolveSessionID(os.Getenv, pArgs, newSession)
 	s, missed := newServer(ctx, c, newTransport(), sessionEnv{
 		cwd:       cwd,
 		machine:   machine,
@@ -1038,6 +1032,24 @@ func hostname() string { return peers.Machine() }
 func newSession() string {
 	// ponytail: pid is unique enough for a session handle; no uuid dep.
 	return fmt.Sprintf("s-%d", os.Getpid())
+}
+
+// resolveSessionID picks this server's session handle. An explicit
+// CLAUDE_SESSION_ID (including one carried across a reload) wins. A reload
+// from an older binary that did not export CLAUDE_SESSION_ID keeps the
+// pid-based fallback ("s-<pid>") rather than switching to the parent's
+// --resume UUID and colliding with its own live presence/lease.
+func resolveSessionID(getenv func(string) string, pArgs string, fallback func() string) string {
+	if id := getenv(sessionIDEnv); id != "" {
+		return id
+	}
+	if getenv(reloadedEnv) != "" {
+		return fallback()
+	}
+	if id := resumeSessionID(pArgs); id != "" {
+		return id
+	}
+	return fallback()
 }
 
 // mutate4go-manifest-begin

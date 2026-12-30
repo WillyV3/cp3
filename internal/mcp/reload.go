@@ -20,8 +20,9 @@ import (
 // under the same name. CP3_NO_RELOAD=1 turns it off.
 
 const (
-	reloadCheckEvery = 10 * time.Second // how often the binary is looked at
-	reloadedEnv      = "CP3_RELOADED"   // set for an image that was exec'd by a reload
+	reloadCheckEvery = 10 * time.Second    // how often the binary is looked at
+	reloadedEnv      = "CP3_RELOADED"      // set for an image that was exec'd by a reload
+	sessionIDEnv     = "CLAUDE_SESSION_ID" // carried across reload so session handle never changes
 )
 
 // reloader watches the file this process was started from.
@@ -106,7 +107,7 @@ func (s *server) maybeReload() {
 	s.writeState()
 	s.t.mu.Lock() // no half-written response
 	logf("reloading into %s (%s)", r.exe, ver)
-	env := append(os.Environ(), reloadedEnv+"=1")
+	env := reloadEnv(os.Environ(), s.session)
 	err = syscall.Exec(r.exe, append([]string{r.exe}, os.Args[1:]...), env)
 	// Only reached when the exec did not happen: carry on as before. The name
 	// is deliberately never released on the way out. A freed name goes to
@@ -114,6 +115,24 @@ func (s *server) maybeReload() {
 	s.t.mu.Unlock()
 	s.busy.Unlock()
 	r.refuse(err)
+}
+
+// reloadEnv returns environ updated for a hot-reloaded image: CP3_RELOADED=1
+// and CLAUDE_SESSION_ID=<sessionID> (when non-empty), replacing any prior
+// entries so repeated reloads preserve the original session handle.
+func reloadEnv(environ []string, sessionID string) []string {
+	out := make([]string, 0, len(environ)+2)
+	for _, kv := range environ {
+		if strings.HasPrefix(kv, reloadedEnv+"=") || (sessionID != "" && strings.HasPrefix(kv, sessionIDEnv+"=")) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, reloadedEnv+"=1")
+	if sessionID != "" {
+		out = append(out, sessionIDEnv+"="+sessionID)
+	}
+	return out
 }
 
 // probe runs a new binary the way a session would need it to work before
